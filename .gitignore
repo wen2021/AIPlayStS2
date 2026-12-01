@@ -3,3 +3,9 @@ node_modules/
 logs/
 *.log
 .trae/
+
+# 本机专用 / 与仓库无关，仅保留在本地
+start.ps1
+start.cmd
+sts2-architecture/
+GameBridge-unified-state-review.md
