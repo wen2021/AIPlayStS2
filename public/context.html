@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StS2 Agent 上下文</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#161a21; --line:#262c36; --text:#d7dce5; --dim:#8b94a3;
+    --accent:#60a5fa; --ok:#34d399; --warn:#fbbf24;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.6 "Segoe UI",system-ui,-apple-system,sans-serif}
+  header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:12px;
+    padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  h1{font-size:15px;margin:0;font-weight:600}
+  #meta{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+  .spacer{flex:1}
+  button{background:#1f2530;color:var(--text);border:1px solid var(--line);border-radius:6px;
+    padding:6px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+  button:hover:not(:disabled){border-color:#3a4553;background:#242b37}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  a.link{color:var(--accent);text-decoration:none;font-size:13px;border:1px solid #24405e;
+    padding:6px 12px;border-radius:6px;white-space:nowrap}
+  a.link:hover{background:#16243a}
+  label{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:13px;cursor:pointer}
+  main{padding:16px;max-width:1180px;margin:0 auto}
+  .msg{border:1px solid var(--line);border-radius:8px;margin-bottom:14px;overflow:hidden;background:#12161c}
+  .role{display:flex;align-items:center;gap:8px;padding:7px 14px;font-size:12px;letter-spacing:.4px;
+    text-transform:uppercase;color:var(--dim);background:#171c24;border-bottom:1px solid var(--line)}
+  .msg.system .role{color:var(--warn)}
+  .msg.user .role{color:var(--accent)}
+  .msg.assistant .role{color:var(--ok)}
+  pre{margin:0;padding:12px 14px;white-space:pre-wrap;word-break:break-word;
+    font:12.8px/1.65 Consolas,"Cascadia Mono",monospace}
+  details summary{cursor:pointer;padding:7px 14px;font-size:12px;color:var(--dim);user-select:none}
+  details summary:hover{color:var(--text)}
+  details pre{border-top:1px solid var(--line)}
+  .empty{color:var(--dim);text-align:center;padding:60px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>上下文</h1>
+  <span id="meta">—</span>
+  <span class="spacer"></span>
+  <button id="prev">←</button>
+  <button id="next">→</button>
+  <label><input id="follow" type="checkbox" checked> 跟随最新</label>
+  <a class="link" href="/">返回控制台</a>
+</header>
+<main id="msgs"><p class="empty">加载中…</p></main>
+<script>
+  const msgsEl = document.getElementById('msgs');
+  const metaEl = document.getElementById('meta');
+  const prevBtn = document.getElementById('prev');
+  const nextBtn = document.getElementById('next');
+  const followEl = document.getElementById('follow');
+
+  let index = null;   // null 表示跟随最新
+  let total = 0;
+
+  function render(d) {
+    total = d.total;
+    metaEl.textContent = `#${d.index + 1} / ${d.total} · ${new Date(d.context.ts).toLocaleTimeString()}`;
+    prevBtn.disabled = d.index <= 0;
+    nextBtn.disabled = d.index >= d.total - 1;
+    msgsEl.textContent = '';
+    for (const m of d.context.messages) {
+      const section = document.createElement('section');
+      section.className = 'msg ' + m.role;
+      const head = document.createElement('div');
+      head.className = 'role';
+      head.textContent = m.role;
+      section.appendChild(head);
+      if (m.role === 'system') {
+        // system 很长，默认折叠
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = `system 提示词 · ${m.content.length} 字符（点击展开）`;
+        const pre = document.createElement('pre');
+        pre.textContent = m.content;
+        details.appendChild(summary);
+        details.appendChild(pre);
+        section.appendChild(details);
+      } else {
+        const pre = document.createElement('pre');
+        pre.textContent = m.content;
+        section.appendChild(pre);
+      }
+      msgsEl.appendChild(section);
+    }
+  }
+
+  async function load() {
+    try {
+      const url = index === null ? '/api/context' : '/api/context?index=' + index;
+      const d = await (await fetch(url, { cache: 'no-store' })).json();
+      if (!d.total || !d.context) {
+        msgsEl.innerHTML = '<p class="empty">暂无上下文（agent 尚未调用模型）</p>';
+        metaEl.textContent = '—';
+        return;
+      }
+      index = d.index;
+      render(d);
+    } catch {
+      metaEl.textContent = '控制服务已断开';
+    }
+  }
+
+  prevBtn.addEventListener('click', () => {
+    if (index === null || index <= 0) return;
+    followEl.checked = false;
+    index -= 1;
+    load();
+  });
+
+  nextBtn.addEventListener('click', () => {
+    if (index === null || index >= total - 1) return;
+    followEl.checked = false;
+    index += 1;
+    load();
+  });
+
+  followEl.addEventListener('change', () => {
+    if (followEl.checked) {
+      index = null;
+      load();
+    }
+  });
+
+  load();
+  setInterval(() => {
+    if (followEl.checked) {
+      index = null;
+      load();
+    }
+  }, 1500);
+</script>
+</body>
+</html>

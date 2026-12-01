@@ -1,0 +1,22 @@
+{
+  "name": "ai-play-sts2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Slay the Spire 2 auto-play agent (GameBridge + DeepSeek)",
+  "engines": {
+    "node": ">=23"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "ui": "node src/server.ts",
+    "once": "node src/index.ts --once",
+    "dry": "node src/index.ts --dry-run",
+    "ping": "node src/index.ts --ping",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  }
+}

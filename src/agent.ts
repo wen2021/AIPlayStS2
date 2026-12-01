@@ -1,0 +1,750 @@
+import type { BridgeClient } from './bridge.ts';
+import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry } from './context.ts';
+import { writeContext } from './contextlog.ts';
+import { fallbackDecision, parseDecision, type Decision, type PlanStep } from './decision.ts';
+import type { LLM } from './llm.ts';
+import type { ActionOutcome, CardTextInfo, ObserveOption, ObserveSnapshot, PilesPayload } from './types.ts';
+import { clamp, log, short, sleep } from './util.ts';
+
+interface AgentOptions {
+  maxSteps: number;
+  /** 允许 menu:abandon / quit:main_menu 这类会丢弃存档的动作。 */
+  allowDestructive: boolean;
+  /** 读取用户注入的全局提示词（每次决策现读，运行中修改立即生效）。 */
+  goal?: () => string;
+}
+
+/** 会丢弃/放弃当前存档的动作；默认不允许模型自行选择。 */
+const DESTRUCTIVE_IDS = new Set(['menu:abandon', 'quit:main_menu']);
+
+/** 单次卡牌文本请求最多带的 id 数（避免 URL 过长）。 */
+const MAX_TEXT_IDS = 30;
+
+/**
+ * 主循环（与用户给定结构一致）：
+ *
+ *   start:
+ *     if 状态读取成功 && 选择获取成功:
+ *       做出选择 / 请求其他接口 → process(返回值)
+ *     else:
+ *       wait
+ *     goto start;
+ *
+ * 战斗内采用"回合计划"：模型一次给出本回合出牌顺序，执行层逐步执行；
+ * 牌没了/能量不够/目标死亡等偏差出现时丢弃剩余计划并重新问模型。
+ */
+export class Agent {
+  private steps = 0;
+  private running = true;
+  private history: HistoryEntry[] = [];
+  private lastCall: ApiResult | null = null;
+  private consecutiveFailures = 0;
+
+  /** 本局记忆：关键决定（选卡、购买、路线、休息等），跨屏保持一致。 */
+  private memory: string[] = [];
+  /** 卡牌模板缓存（按 id，id+ 为升级版）；实例数值每回合现查不缓存。 */
+  private readonly textById = new Map<string, CardTextInfo>();
+  /** 遗物文本缓存（id → 中文名 + 描述），避免每步重复请求。 */
+  private readonly relicText = new Map<string, { title: string; description: string }>();
+  /** 本回合已因"还剩能量/手牌"重新问过一次模型的标记，防死循环。 */
+  private reAskedTurn = -1;
+  /** 本回合 play 失败次数：连续多张牌打不出，说明桥给的费用/可打出状态与游戏不符。 */
+  private playFailuresThisTurn = 0;
+  /** 当前回合计划；turn 与快照回合不一致即作废。 */
+  private plan: { turn: number; steps: PlanStep[]; endturn: boolean } | null = null;
+
+  /** 同一动作连续成功次数（防原地打转）。 */
+  private lastActKey = '';
+  private sameActCount = 0;
+  /** 本相位内已失败两次的动作：屏蔽，逼模型换动作。 */
+  private blocked = new Set<string>();
+  private failureCounts = new Map<string, number>();
+  private blockedKey = '';
+  /** 同一动作连续 applied_but_unverified 次数：这类"点了但状态没变"多为等队友/界面动画。 */
+  private unverifiedCounts = new Map<string, number>();
+  /** 静默期截止时间：期间只读状态、不调模型，避免重复输出。 */
+  private silentUntil = 0;
+  /** 长时间卡在同一等待相位时的计时（用于发现桥没识别当前界面）。 */
+  private stuckKey = '';
+  private stuckSince = 0;
+  private lastStuckLogAt = 0;
+  /** 连续读不到状态的次数（游戏退出时用来止损）。 */
+  private observeFailures = 0;
+  /** 战斗结束记录 HP 用。 */
+  private lastCombatHp: number | null = null;
+  /** 等待日志节流。 */
+  private lastWaitReason = '';
+  private lastWaitLogAt = 0;
+
+  private readonly bridge: BridgeClient;
+  private readonly llm: LLM;
+  private readonly options: AgentOptions;
+
+  constructor(bridge: BridgeClient, llm: LLM, options: AgentOptions) {
+    this.bridge = bridge;
+    this.llm = llm;
+    this.options = options;
+  }
+
+  get stepCount(): number {
+    return this.steps;
+  }
+
+  stop(): void {
+    this.running = false;
+  }
+
+  async run(): Promise<void> {
+    while (this.running && this.steps < this.options.maxSteps) {
+      await this.iteration();
+    }
+  }
+
+  private async iteration(): Promise<void> {
+    // 静默期：点击已生效但界面没变化（等队友、动画、投票），此时再问模型只会重复输出。
+    if (Date.now() < this.silentUntil) {
+      await sleep(700);
+      return;
+    }
+    let snapshot: ObserveSnapshot;
+    try {
+      snapshot = await this.bridge.observe();
+    } catch (error) {
+      await this.onObserveFailure(short((error as Error).message));
+      return;
+    }
+
+    if (!snapshot.ok) {
+      await this.onObserveFailure(short(snapshot.error ?? 'unknown'));
+      return;
+    }
+
+    this.observeFailures = 0;
+    // 相位/回合变化时清空失败屏蔽：新回合里同一张牌是新的机会。
+    const phaseKey = `${snapshot.phase}|${snapshot.combat?.turn ?? ''}|${snapshot.run?.actFloor ?? ''}`;
+    if (phaseKey !== this.blockedKey) {
+      this.blockedKey = phaseKey;
+      this.blocked.clear();
+      this.failureCounts.clear();
+      this.unverifiedCounts.clear();
+      this.silentUntil = 0;
+      this.playFailuresThisTurn = 0;
+    }
+
+    // interactive 是桥给出的唯一就绪判据：动画/敌回合/过渡都在这拦掉。
+    if (snapshot.interactive !== true) {
+      const waitMs = clamp(snapshot.retryAfterMs ?? 500, 100, 5000);
+      const reason = snapshot.waitingReason ?? snapshot.phase;
+      // 桥长时间停在"加载/未知"相位：多半是它没识别当前界面（角色选择屏等），不能无声干等。
+      const stuckKey = `${snapshot.phase}|${reason}`;
+      if (stuckKey !== this.stuckKey) {
+        this.stuckKey = stuckKey;
+        this.stuckSince = Date.now();
+        this.lastStuckLogAt = 0;
+      }
+      const stuckMs = Date.now() - this.stuckSince;
+      // 桥给了相位、却没有任何可执行项也没有 waitingReason：它没适配这个界面（如遗物触发的选牌），
+      // 上层只会无声干等，必须按加载态同样止损。
+      const emptyUnhandled =
+        !snapshot.waitingReason &&
+        (snapshot.options ?? []).length === 0 &&
+        (snapshot.also ?? []).length === 0;
+      if (/loading|unknown|^menu$/.test(String(reason)) || emptyUnhandled) {
+        if (stuckMs > 60000 && Date.now() - this.lastStuckLogAt > 60000) {
+          log(
+            emptyUnhandled
+              ? `已在 ${snapshot.phase} 停留 ${Math.round(stuckMs / 1000)}s：桥没返回任何可执行选项（可能未适配该界面），请检查桥`
+              : `已卡在 ${stuckKey} ${Math.round(stuckMs / 1000)}s：GameBridge 可能没识别当前界面，请检查桥`,
+          );
+          this.lastStuckLogAt = Date.now();
+        }
+        if (stuckMs > (emptyUnhandled ? 180000 : 300000)) {
+          log(`同一相位停留超过 ${emptyUnhandled ? 3 : 5} 分钟且无进展，停止运行（${stuckKey}）`);
+          this.running = false;
+          return;
+        }
+      }
+      // 多人：自己已结束回合、队友还在出牌。这是正常等待，不能重复点结束回合。
+      if (reason === 'waiting_other_players') {
+        const now = Date.now();
+        if (this.lastWaitReason !== reason || now - this.lastWaitLogAt > 5000) {
+          const turn = snapshot.combat?.turn;
+          log(`等待队友出牌${turn ? `（第 ${turn} 回合，自己已结束回合）` : '（自己已结束回合）'}`);
+          this.lastWaitReason = reason;
+          this.lastWaitLogAt = now;
+        }
+        await sleep(clamp(waitMs, 300, 1500));
+        return;
+      }
+      // 本地角色已死：多人局转入观战，等队友打完或整局结束，期间不做任何操作。
+      if (reason === 'player_dead') {
+        const now = Date.now();
+        if (this.lastWaitReason !== reason || now - this.lastWaitLogAt > 15000) {
+          log('角色已死亡，观战中（等待队友结束或整局结束）');
+          this.lastWaitReason = reason;
+          this.lastWaitLogAt = now;
+        }
+        await sleep(clamp(waitMs, 1000, 3000));
+        return;
+      }
+      // 同一原因每 3 秒最多打一行日志，避免过渡期刷屏。
+      const now = Date.now();
+      if (reason !== this.lastWaitReason || now - this.lastWaitLogAt > 3000) {
+        log(`等待 ${waitMs}ms（${reason}）`);
+        this.lastWaitReason = reason;
+        this.lastWaitLogAt = now;
+      }
+      await sleep(waitMs);
+      return;
+    }
+
+    this.trackCombatHp(snapshot);
+
+    // 局终：不再操作，直接收尾。
+    if (snapshot.end?.hasRunEnded) {
+      log(`检测到局终（${snapshot.end.win ? '胜利' : '失败'}）`);
+      this.memory.push(`局终：${snapshot.end.win ? '胜利' : '失败'}`);
+      this.running = false;
+      return;
+    }
+
+    // 同回合已有多张牌打不出去：桥给的能量/费用/可打出状态与实际不符（见桥文档第 8 条），
+    // 继续换牌试只会空转，直接结束回合收敛。
+    if (
+      snapshot.phase === 'combat' &&
+      this.playFailuresThisTurn >= 3 &&
+      this.isSelectable(snapshot, 'endturn') &&
+      !this.blocked.has('endturn')
+    ) {
+      log(`本回合已有 ${this.playFailuresThisTurn} 张牌打出失败，费用/可打出状态可能不准，直接结束回合`);
+      this.plan = null;
+      await this.act('endturn', null, '多张牌打不出去，收敛结束回合', snapshot);
+      return;
+    }
+
+    const texts = await this.collectTexts(snapshot);
+    const relics = await this.collectRelicTexts(snapshot);
+
+    // 1) 有生效中的回合计划：优先按计划执行。
+    if (snapshot.phase === 'combat' && this.plan) {
+      const turn = snapshot.combat?.turn ?? 0;
+      if (this.plan.turn !== turn) {
+        log(`进入新回合（${turn}），旧计划作废`);
+        this.plan = null;
+      } else if (this.plan.steps.length > 0) {
+        const step = this.plan.steps[0];
+        if (this.isSelectable(snapshot, step.id) && this.isValidTarget(snapshot, step.target) && !this.blocked.has(step.id)) {
+          this.steps += 1;
+          const outcome = await this.act(step.id, step.target, '计划内', snapshot);
+          if (outcome?.ok) this.plan.steps.shift();
+          else this.plan = null;
+          return;
+        }
+
+        log(`计划步骤 ${step.id} 与现状不符，丢弃剩余计划重新决策`);
+        this.plan = null;
+      } else if (this.plan.endturn && this.isSelectable(snapshot, 'endturn')) {
+        // 计划执行完但还有能量、手牌还能打：再问一次模型，而不是直接把回合扔掉。
+        const energy = snapshot.combat?.energy ?? 0;
+        const hasPlay = (snapshot.options ?? []).some(
+          (o: ObserveOption) => o.id.startsWith('play:') && o.enabled !== false,
+        );
+        if (energy > 0 && hasPlay && this.reAskedTurn !== turn) {
+          this.reAskedTurn = turn;
+          log(`计划已执行完，还剩 ${energy} 点能量且手牌可打，重新询问模型`);
+          this.plan = null;
+          return;
+        }
+        this.steps += 1;
+        await this.act('endturn', null, '计划收尾', snapshot);
+        this.plan = null;
+        return;
+      } else {
+        this.plan = null;
+      }
+    }
+
+    // 2) 没有计划：问模型。
+    const decision = await this.decide(snapshot, texts, relics);
+    this.steps += 1;
+
+    if (decision.kind === 'plan') {
+      const steps = this.validatePlan(decision.plays, snapshot);
+      const turn = snapshot.combat?.turn ?? 0;
+      if (steps.length === 0) {
+        if (decision.endturn && this.isSelectable(snapshot, 'endturn')) {
+          await this.act('endturn', null, decision.reason || '本回合不出牌', snapshot);
+        } else {
+          await sleep(400);
+        }
+        this.plan = null;
+        return;
+      }
+
+      this.plan = { turn, steps: steps.slice(1), endturn: decision.endturn };
+      const outcome = await this.act(steps[0].id, steps[0].target, decision.reason, snapshot);
+      if (!outcome?.ok) this.plan = null;
+      return;
+    }
+
+    await this.execute(decision, snapshot);
+  }
+
+  /** 读不到状态：节流重试；连续失败到阈值就停，避免游戏退出后无限空转。 */
+  private async onObserveFailure(reason: string): Promise<void> {
+    this.observeFailures += 1;
+    if (this.observeFailures === 1 || this.observeFailures % 5 === 0) {
+      log(`读取状态失败（连续 ${this.observeFailures} 次）：${reason}`);
+    }
+    if (this.observeFailures >= 20) {
+      log('连续 20 次读不到游戏状态，停止运行（游戏可能已退出，请确认后重启）');
+      this.running = false;
+      return;
+    }
+    await sleep(this.observeFailures > 5 ? 3000 : 1500);
+  }
+
+  /** 让模型做一次决策（失败重试一次，再不行就等等）。 */
+  private async decide(
+    snapshot: ObserveSnapshot,
+    texts: CardTextIndex,
+    relics: Record<string, { title: string; description: string }>,
+  ): Promise<Decision> {
+    const messages = buildMessages(this.promptView(snapshot), {
+      history: this.history,
+      lastCall: this.lastCall,
+      memory: this.memory,
+      texts,
+      relics,
+      blocked: [...this.blocked],
+      plan: this.plan ? { steps: this.plan.steps, endturn: this.plan.endturn } : null,
+      goal: this.options.goal?.(),
+    });
+    this.lastCall = null;
+    writeContext(messages);
+
+    let content = '';
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        content = await this.llm.chat(messages, { json: true });
+        break;
+      } catch (error) {
+        log(`模型调用失败（第 ${attempt} 次）：${short((error as Error).message)}`);
+        if (attempt === 2) return { kind: 'wait', ms: 2000, reason: 'LLM 调用失败' };
+        await sleep(1500);
+      }
+    }
+
+    log(`模型输出：${short(content, 260)}`);
+
+    let decision: Decision;
+    try {
+      decision = parseDecision(content);
+    } catch (error) {
+      log(`决策解析失败：${short((error as Error).message)}`);
+      return fallbackDecision(snapshot, '模型输出无法解析', this.blocked);
+    }
+
+    return this.validate(decision, snapshot);
+  }
+
+  /** 给模型看的快照：把本轮已失败的动作摘掉，避免它反复点同一个坏选项。 */
+  private promptView(snapshot: ObserveSnapshot): ObserveSnapshot {
+    if (this.blocked.size === 0) return snapshot;
+    return {
+      ...snapshot,
+      options: (snapshot.options ?? []).filter((o) => !this.blocked.has(o.id)),
+      also: (snapshot.also ?? []).filter((o) => !this.blocked.has(o.id)),
+    };
+  }
+
+  /** 校验模型给的 id / target 必须来自当前快照，防止幻觉和过期 id。 */
+  private validate(decision: Decision, snapshot: ObserveSnapshot): Decision {
+    if (decision.kind === 'plan' && snapshot.phase !== 'combat') {
+      log('非战斗阶段收到 plan，按单项动作处理');
+      const first = decision.plays[0];
+      if (!first) return fallbackDecision(snapshot, '非战斗阶段收到空计划', this.blocked);
+      return this.validate({ kind: 'act', id: first.id, target: first.target, reason: decision.reason }, snapshot);
+    }
+
+    if (decision.kind !== 'act') return decision;
+
+    if (!this.isSelectable(snapshot, decision.id) || this.blocked.has(decision.id)) {
+      // 选卡屏没有 skip：模型想放弃时改点取消，而不是退化成"随便选一张"。
+      if (decision.id === 'card_select:skip' && this.isSelectable(snapshot, 'card_select:cancel')) {
+        log('选卡屏没有 skip，改执行 card_select:cancel');
+        return { kind: 'act', id: 'card_select:cancel', target: null, reason: decision.reason || '放弃本次选牌' };
+      }
+      log(`拒绝模型给出的未知/已失败 id：${decision.id}`);
+      return fallbackDecision(snapshot, 'id 不在可选项里', this.blocked);
+    }
+
+    // 默认拦截会丢弃存档的动作，避免无人值守时误触。
+    if (!this.options.allowDestructive && DESTRUCTIVE_IDS.has(decision.id)) {
+      log(`默认禁止破坏性动作 ${decision.id}（需要时设 AGENT_ALLOW_DESTRUCTIVE=true）`);
+      return fallbackDecision(snapshot, '破坏性动作被安全策略拦截', this.blocked);
+    }
+
+    if (!this.isValidTarget(snapshot, decision.target)) {
+      log(`目标 id 无效，改为 null：${decision.target}`);
+      return { ...decision, target: null };
+    }
+
+    return decision;
+  }
+
+  /** 过滤计划里当前不可执行的步骤（保留顺序），并拦截破坏性动作。 */
+  private validatePlan(plays: PlanStep[], snapshot: ObserveSnapshot): PlanStep[] {
+    const selectable = [...(snapshot.options ?? []), ...(snapshot.also ?? [])].filter(
+      (o) => o.enabled !== false && !this.blocked.has(o.id),
+    );
+    const used = new Set<string>();
+    const valid: PlanStep[] = [];
+    for (const step of plays) {
+      if (!step.id.startsWith('play:') && !step.id.startsWith('potion:use:')) {
+        log(`计划里混入非出牌动作，丢弃：${step.id}`);
+        continue;
+      }
+
+      let id: string | null = selectable.some((o) => o.id === step.id) ? step.id : null;
+
+      // 模型常把同一张牌的 uid 写两次：用同名、未入计划的牌替换，避免为此多问一次。
+      if (id && used.has(id)) {
+        const label = selectable.find((o) => o.id === id)?.label ?? '';
+        const replacement = selectable.find(
+          (o) => o.label === label && !used.has(o.id) && o.id.startsWith(step.id.slice(0, 5)) && o.enabled !== false,
+        );
+        if (replacement) {
+          log(`计划里重复出现 ${id}，替换为同名牌 ${replacement.id}`);
+          id = replacement.id;
+        } else {
+          log(`计划里重复出现 ${id} 且无同名替换，丢弃该步`);
+          id = null;
+        }
+      }
+
+      if (!id) {
+        log(`计划步骤不可用，丢弃：${step.id}`);
+        continue;
+      }
+
+      used.add(id);
+      const target = this.isValidTarget(snapshot, step.target) ? step.target : null;
+      valid.push({ id, target });
+    }
+    return valid;
+  }
+
+  private isSelectable(snapshot: ObserveSnapshot, id: string): boolean {
+    return [...(snapshot.options ?? []), ...(snapshot.also ?? [])].some((o) => o.id === id && o.enabled !== false);
+  }
+
+  private isValidTarget(snapshot: ObserveSnapshot, target: string | null): boolean {
+    if (!target) return true;
+    return (snapshot.targets ?? []).some((t) => t.id === target);
+  }
+
+  private async execute(decision: Decision, snapshot: ObserveSnapshot): Promise<void> {
+    if (decision.kind === 'wait') {
+      const waitMs = clamp(decision.ms, 100, 3000);
+      log(`决策等待 ${waitMs}ms（${decision.reason}）`);
+      await sleep(waitMs);
+      return;
+    }
+
+    if (decision.kind === 'call') {
+      log(`调用其他接口 ${decision.api}（${decision.reason}）`);
+      try {
+        const piles = await this.bridge.piles();
+        if (!piles.ok) {
+          log(`接口 ${decision.api} 失败：${short(piles.error ?? 'unknown')}`);
+          this.history.push({ action: `call ${decision.api}`, result: `失败：${short(piles.error ?? '')}` });
+          return;
+        }
+        const summary = renderPiles(piles);
+        this.lastCall = { api: decision.api, summary };
+        this.history.push({ action: `call ${decision.api}`, result: summarizePiles(piles) });
+        log(`接口 ${decision.api}：${summarizePiles(piles)}`);
+      } catch (error) {
+        log(`接口 ${decision.api} 异常：${short((error as Error).message)}`);
+        this.history.push({ action: `call ${decision.api}`, result: '异常' });
+      }
+      return;
+    }
+
+    if (decision.kind === 'plan') return; // 计划已在 iteration 里展开
+    await this.act(decision.id, decision.target, decision.reason, snapshot);
+  }
+
+  /** 执行一次语义动作，并按 status 语义决定等待策略（不重试同一个 id）。 */
+  private async act(
+    id: string,
+    target: string | null,
+    reason: string,
+    snapshot: ObserveSnapshot,
+  ): Promise<ActionOutcome | null> {
+    const key = `${id}|${target ?? ''}`;
+    if (key === this.lastActKey) this.sameActCount += 1;
+    else {
+      this.lastActKey = key;
+      this.sameActCount = 1;
+    }
+    if (this.sameActCount >= 3) {
+      log(`同一动作已连续执行 ${this.sameActCount} 次（${id}），先等一会儿避免空转`);
+      await sleep(600);
+    }
+
+    log(`执行 ${id}${target ? ` → ${target}` : ''}（${reason}）`);
+    try {
+      const outcome = await this.bridge.act(id, target);
+      const result = `${outcome.status}${outcome.reason ? `：${short(outcome.reason, 80)}` : ''}`;
+      this.history.push({ action: `act ${id}${target ? ` → ${target}` : ''}`, result });
+      if (this.history.length > 12) this.history = this.history.slice(-12);
+
+      log(`结果 ${outcome.status}${outcome.reason ? `（${short(outcome.reason, 100)}）` : ''}`);
+
+      if (outcome.ok) {
+        this.consecutiveFailures = 0;
+        this.failureCounts.delete(id);
+        this.onApplied(id, snapshot);
+        // 结束回合后到敌人行动之间还有一小段"仍可交互"的窗口，再问模型只会重复点结束回合。
+        this.suppressEndturnAfterApplied(id);
+      } else {
+        this.consecutiveFailures += 1;
+        // 同一动作失败两次就屏蔽到本回合/本屏结束：模型再想点也点不了，必须换一条路。
+        if (outcome.status === 'failed') {
+          if (id.startsWith('play:')) this.playFailuresThisTurn += 1;
+          const count = (this.failureCounts.get(id) ?? 0) + 1;
+          this.failureCounts.set(id, count);
+          if (count >= 2) {
+            this.blocked.add(id);
+            log(`动作 ${id} 已失败 ${count} 次，本轮内屏蔽`);
+          }
+        }
+      }
+
+      if (outcome.status === 'not_ready') {
+        await sleep(clamp(outcome.retryAfterMs ?? 400, 100, 3000));
+      } else if (outcome.status === 'applied_but_unverified') {
+        // 点击已被游戏接受但界面没变化（等队友投票、动画、无效坐标）：
+        // 同一动作第二次出现就静默一段，期间只读状态不调模型，避免模型反复输出同一条决策。
+        const count = (this.unverifiedCounts.get(id) ?? 0) + 1;
+        this.unverifiedCounts.set(id, count);
+        if (count >= 2) {
+          this.blocked.add(id);
+          this.silentUntil = Date.now() + 8000;
+          log(`动作 ${id} 连续 ${count} 次点击后状态未变化，静默 8s 再读（可能在等队友或界面未响应）`);
+        }
+        await sleep(300);
+      }
+
+      // 窗口切不到前台时，后面每次点击都会失败：先歇一下再重读。
+      if (outcome.reason?.includes('切到前台')) {
+        log('游戏窗口无法前台化，等待 2s 后重试');
+        await sleep(2000);
+      }
+
+      if (this.consecutiveFailures >= 5) {
+        log('连续 5 次动作未成功，暂停 3s 后重读状态');
+        this.consecutiveFailures = 0;
+        await sleep(3000);
+      }
+
+      return outcome;
+    } catch (error) {
+      log(`动作异常：${short((error as Error).message)}`);
+      this.history.push({ action: `act ${id}`, result: '异常' });
+      await sleep(800);
+      return null;
+    }
+  }
+
+  /** 结束回合成功后的抑制：本回合内屏蔽 endturn，并静默一小段，等敌人行动开始。 */
+  private suppressEndturnAfterApplied(id: string): void {
+    if (id !== 'endturn') return;
+    this.blocked.add('endturn');
+    this.silentUntil = Math.max(this.silentUntil, Date.now() + 1500);
+  }
+
+  /** 成功动作写入单局记忆（只记关键决定，不记每张牌）。 */
+  private onApplied(id: string, snapshot: ObserveSnapshot): void {
+    const option = [...(snapshot.options ?? []), ...(snapshot.also ?? [])].find((o) => o.id === id);
+    const label = option?.label ?? '';
+    const floor = snapshot.run?.actFloor;
+    const prefix = typeof floor === 'number' ? `层${floor} ` : '';
+    let note = '';
+
+    if (id.startsWith('card:')) note = `选卡奖励：${label}`;
+    else if (id.startsWith('card_select:') && /^\d+$/.test(id.slice('card_select:'.length))) {
+      note = `选牌：${label}`;
+    } else if (id.startsWith('shop:') && /^shop:\d+$/.test(id)) {
+      const cost = option?.data?.cost;
+      note = `购买：${label}${typeof cost === 'number' ? `（${cost}金）` : ''}`;
+    } else if (id.startsWith('rest:')) note = `休息：${label}`;
+    else if (id.startsWith('relic:')) note = `遗物：${label}`;
+    else if (id.startsWith('treasure:relic:')) note = `宝箱遗物：${label}`;
+    else if (id.startsWith('map:')) note = `路线：${id.slice('map:'.length)} ${option?.label ?? ''}`.trim();
+    else if (id.startsWith('event:')) note = `事件：${option?.data?.titleKey ?? option?.data?.textKey ?? label}`;
+    else if (id.startsWith('potion:use:')) note = `使用药水：${label}`;
+
+    if (note) this.memory.push(prefix + note);
+    if (this.memory.length > 40) this.memory = this.memory.slice(-40);
+  }
+
+  /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */
+  private trackCombatHp(snapshot: ObserveSnapshot): void {
+    const hp = snapshot.player?.hp;
+    if (snapshot.phase === 'combat') {
+      if (typeof hp === 'number') this.lastCombatHp = hp;
+      return;
+    }
+    if (!this.lastCombatHp || typeof hp !== 'number') return;
+    if (hp !== this.lastCombatHp) {
+      this.memory.push(`战斗结束：HP ${this.lastCombatHp} → ${hp}`);
+      this.lastCombatHp = null;
+    }
+  }
+
+  /** 遗物文本：只请求缓存里没有的 id；描述里的 {Var} 是桥没解析的数值。 */
+  private async collectRelicTexts(
+    snapshot: ObserveSnapshot,
+  ): Promise<Record<string, { title: string; description: string }>> {
+    const ids = (snapshot.player?.relics ?? []).map((r) => r.id);
+    const missing = ids.filter((id) => !this.relicText.has(id));
+    if (missing.length > 0) {
+      try {
+        const keys = missing.flatMap((id) => [`${id}.title`, `${id}.description`]);
+        const response = await this.bridge.text(keys, 'relics');
+        if (response.ok && response.texts) {
+          const byKey = new Map(response.texts.map((t) => [t.key, t.text]));
+          for (const id of missing) {
+            this.relicText.set(id, {
+              title: cleanText(byKey.get(`${id}.title`) ?? ''),
+              description: cleanText(byKey.get(`${id}.description`) ?? ''),
+            });
+          }
+        }
+      } catch (error) {
+        log(`遗物文本读取异常：${short((error as Error).message)}`);
+      }
+    }
+
+    const out: Record<string, { title: string; description: string }> = {};
+    for (const id of ids) {
+      const text = this.relicText.get(id);
+      if (text) out[id] = text;
+    }
+    return out;
+  }
+
+  /** 收集本步要展示的卡牌文本：战斗用 uid（实例当前值），其它屏用 id（模板）。 */
+  private async collectTexts(snapshot: ObserveSnapshot): Promise<CardTextIndex> {
+    const byUid: Record<string, CardTextInfo> = {};
+    const byId: Record<string, CardTextInfo> = {};
+
+    try {
+      if (snapshot.phase === 'combat') {
+        const uids = (snapshot.options ?? [])
+          .filter((o: ObserveOption) => o.id.startsWith('play:'))
+          .map((o: ObserveOption) => o.id.slice('play:'.length));
+        await this.fetchUidTexts(uids, byUid);
+      } else if (snapshot.phase === 'hand_select') {
+        // 手牌选择模式：选项 data.uid 就是手牌实例，能拿到含加成的当前值。
+        const uids = (snapshot.options ?? [])
+          .filter((o: ObserveOption) => o.id.startsWith('select:') && typeof o.data?.uid === 'number')
+          .map((o: ObserveOption) => String(o.data!.uid));
+        await this.fetchUidTexts(uids, byUid);
+      } else {
+        await this.fillIdTexts(snapshot);
+      }
+    } catch (error) {
+      log(`卡牌文本请求异常：${short((error as Error).message)}`);
+    }
+
+    for (const [key, value] of this.textById) byId[key] = value;
+    return { byUid, byId };
+  }
+
+  /** 按实例地址批量取卡牌文本（当前生效值）。 */
+  private async fetchUidTexts(uids: string[], byUid: Record<string, CardTextInfo>): Promise<void> {
+    if (uids.length === 0) return;
+    const response = await this.bridge.cardText({ uids });
+    if (!response.ok) {
+      log(`卡牌文本读取失败：${short(response.error ?? 'unknown')}`);
+      return;
+    }
+    for (let i = 0; i < uids.length; i += 1) {
+      const text = response.texts?.[i];
+      if (text && text.found) byUid[uids[i]] = text;
+    }
+  }
+
+  /** 非战斗屏：把选项里的卡牌 id 与牌组 id 拉成文本模板并缓存。 */
+  private async fillIdTexts(snapshot: ObserveSnapshot): Promise<void> {
+    const wanted = new Map<string, boolean>();
+    const add = (id: string | null, upgraded: boolean): void => {
+      if (!id) return;
+      if (!wanted.has(id) || upgraded) wanted.set(id, upgraded);
+    };
+
+    for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+      // 商店里的遗物/药水不是卡牌，查 cards 表只会白跑。
+      const category = typeof option.data?.category === 'string' ? option.data.category : '';
+      if (category && category !== 'card' && category !== 'colorless') continue;
+      add(pickCardId(option), option.label?.endsWith('+') === true);
+      const cards = option.data?.cards;
+      if (Array.isArray(cards)) {
+        for (const card of cards) if (typeof card === 'string' && /^[A-Z][A-Z0-9_]*$/.test(card)) add(card, false);
+      }
+    }
+    for (const card of snapshot.player?.deck ?? []) add(card.id, card.upgraded === true);
+
+    const plain: string[] = [];
+    const upgraded: string[] = [];
+    for (const [id, up] of wanted) {
+      const key = id + (up ? '+' : '');
+      if (this.textById.has(key)) continue;
+      (up ? upgraded : plain).push(id);
+    }
+
+    await this.fetchIdTexts(plain, false);
+    await this.fetchIdTexts(upgraded, true);
+  }
+
+  private async fetchIdTexts(ids: string[], upgraded: boolean): Promise<void> {
+    for (let i = 0; i < ids.length; i += MAX_TEXT_IDS) {
+      const batch = ids.slice(i, i + MAX_TEXT_IDS);
+      const response = await this.bridge.cardText({ ids: batch, upgraded });
+      if (!response.ok) {
+        log(`卡牌文本（id 模式）读取失败：${short(response.error ?? 'unknown')}`);
+        return;
+      }
+      for (let j = 0; j < batch.length; j += 1) {
+        const text = response.texts?.[j];
+        if (text && text.found) this.textById.set(batch[j] + (upgraded ? '+' : ''), text);
+      }
+    }
+  }
+}
+
+/** 去掉本地化文本里的 BBCode 标签与多余空白。 */
+function cleanText(text: string): string {
+  return text
+    .replace(/\[\/?[a-zA-Z][^\]]*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function summarizePiles(piles: PilesPayload): string {
+  return `抽${piles.draw?.length ?? 0} 弃${piles.discard?.length ?? 0} 消耗${piles.exhaust?.length ?? 0}`;
+}
+
+function renderPiles(piles: PilesPayload): string {
+  const fmt = (cards: PilesPayload['draw']): string =>
+    (cards ?? []).map((c) => `${c.id}${c.upgraded ? '+' : ''}`).join('、') || '空';
+  return [
+    `抽牌堆（第 1 项是下一张抽到的牌）: ${fmt(piles.draw)}`,
+    `弃牌堆: ${fmt(piles.discard)}`,
+    `消耗堆: ${fmt(piles.exhaust)}`,
+  ].join('\n');
+}
