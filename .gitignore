@@ -4,6 +4,9 @@ logs/
 *.log
 .trae/
 
+# 运行时用户数据：全局提示词由控制台写入，不入库
+goal.md
+
 # 本机专用 / 与仓库无关，仅保留在本地
 start.ps1
 start.cmd

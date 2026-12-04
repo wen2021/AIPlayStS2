@@ -1,5 +1,5 @@
 import type { BridgeClient } from './bridge.ts';
-import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry } from './context.ts';
+import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry, type PotionTextIndex, type PowerTextIndex } from './context.ts';
 import { writeContext } from './contextlog.ts';
 import { fallbackDecision, parseDecision, type Decision, type PlanStep } from './decision.ts';
 import type { LLM } from './llm.ts';
@@ -12,6 +12,8 @@ interface AgentOptions {
   allowDestructive: boolean;
   /** 读取用户注入的全局提示词（每次决策现读，运行中修改立即生效）。 */
   goal?: () => string;
+  /** 暂停标记：为 true 时停在主循环里等待，不再读状态/调模型（当前动作会先执行完）。 */
+  paused?: () => boolean;
 }
 
 /** 会丢弃/放弃当前存档的动作；默认不允许模型自行选择。 */
@@ -46,12 +48,18 @@ export class Agent {
   private readonly textById = new Map<string, CardTextInfo>();
   /** 遗物文本缓存（id → 中文名 + 描述），避免每步重复请求。 */
   private readonly relicText = new Map<string, { title: string; description: string }>();
+  /** 状态（buff）文本缓存：key = power id；描述是静态效果说明，层数单独渲染。 */
+  private readonly powerText = new Map<string, { title: string; description: string }>();
+  /** 药水文本缓存：key = 药水 id；描述可能含未解析的 {Var} 占位符。 */
+  private readonly potionText = new Map<string, { title: string; description: string }>();
   /** 本回合已因"还剩能量/手牌"重新问过一次模型的标记，防死循环。 */
   private reAskedTurn = -1;
   /** 本回合 play 失败次数：连续多张牌打不出，说明桥给的费用/可打出状态与游戏不符。 */
   private playFailuresThisTurn = 0;
-  /** 当前回合计划；turn 与快照回合不一致即作废。 */
-  private plan: { turn: number; steps: PlanStep[]; endturn: boolean } | null = null;
+  /** 当前计划；scope 由 planScope() 计算（战斗按回合，其他按幕+层），不一致即作废。 */
+  private plan: { scope: string; steps: PlanStep[]; endturn: boolean; raw: string } | null = null;
+  /** 同作用域内最近一次模型输出：计划被打断时把输出和剩余步骤放回上下文。 */
+  private lastDecision: { scope: string; raw: string; remaining: PlanStep[] | null } | null = null;
 
   /** 同一动作连续成功次数（防原地打转）。 */
   private lastActKey = '';
@@ -95,7 +103,20 @@ export class Agent {
   }
 
   async run(): Promise<void> {
+    let pauseLogged = false;
     while (this.running && this.steps < this.options.maxSteps) {
+      if (this.options.paused?.()) {
+        if (!pauseLogged) {
+          log('已暂停：停在主循环等待继续（当前动作已执行完）');
+          pauseLogged = true;
+        }
+        await sleep(500);
+        continue;
+      }
+      if (pauseLogged) {
+        log('已继续运行');
+        pauseLogged = false;
+      }
       await this.iteration();
     }
   }
@@ -222,29 +243,43 @@ export class Agent {
       return;
     }
 
+    // 桥的 observe 不输出药水选项：战斗中把腰带药水合成到选项里，供模型选择与执行校验。
+    snapshot = this.withPotionOptions(snapshot);
+
     const texts = await this.collectTexts(snapshot);
     const relics = await this.collectRelicTexts(snapshot);
+    const powers = await this.collectPowerTexts(snapshot);
+    const potions = await this.collectPotionTexts(snapshot);
 
-    // 1) 有生效中的回合计划：优先按计划执行。
-    if (snapshot.phase === 'combat' && this.plan) {
-      const turn = snapshot.combat?.turn ?? 0;
-      if (this.plan.turn !== turn) {
-        log(`进入新回合（${turn}），旧计划作废`);
-        this.plan = null;
-      } else if (this.plan.steps.length > 0) {
+    const scope = this.planScope(snapshot);
+    if (this.lastDecision && this.lastDecision.scope !== scope) this.lastDecision = null;
+    if (this.plan && this.plan.scope !== scope) {
+      log('界面/回合已变化，旧计划作废');
+      this.plan = null;
+    }
+
+    // 1) 有生效中的计划：优先按计划执行（战斗与非战斗通用）。
+    if (this.plan) {
+      if (this.plan.steps.length > 0) {
         const step = this.plan.steps[0];
-        if (this.isSelectable(snapshot, step.id) && this.isValidTarget(snapshot, step.target) && !this.blocked.has(step.id)) {
+        const usable =
+          this.isSelectable(snapshot, step.id) &&
+          this.isValidTarget(snapshot, step.target) &&
+          !this.blocked.has(step.id) &&
+          (this.options.allowDestructive || !DESTRUCTIVE_IDS.has(step.id));
+        if (usable) {
           this.steps += 1;
           const outcome = await this.act(step.id, step.target, '计划内', snapshot);
           if (outcome?.ok) this.plan.steps.shift();
-          else this.plan = null;
+          else this.interruptPlan();
           return;
         }
 
         log(`计划步骤 ${step.id} 与现状不符，丢弃剩余计划重新决策`);
-        this.plan = null;
+        this.interruptPlan();
       } else if (this.plan.endturn && this.isSelectable(snapshot, 'endturn')) {
-        // 计划执行完但还有能量、手牌还能打：再问一次模型，而不是直接把回合扔掉。
+        // 战斗计划执行完但还有能量、手牌还能打：再问一次模型，而不是直接把回合扔掉。
+        const turn = snapshot.combat?.turn ?? 0;
         const energy = snapshot.combat?.energy ?? 0;
         const hasPlay = (snapshot.options ?? []).some(
           (o: ObserveOption) => o.id.startsWith('play:') && o.enabled !== false,
@@ -265,29 +300,41 @@ export class Agent {
     }
 
     // 2) 没有计划：问模型。
-    const decision = await this.decide(snapshot, texts, relics);
+    const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions);
     this.steps += 1;
 
     if (decision.kind === 'plan') {
-      const steps = this.validatePlan(decision.plays, snapshot);
-      const turn = snapshot.combat?.turn ?? 0;
+      const steps = this.validatePlanSteps(decision.plays, snapshot);
       if (steps.length === 0) {
-        if (decision.endturn && this.isSelectable(snapshot, 'endturn')) {
+        if (snapshot.phase === 'combat' && decision.endturn && this.isSelectable(snapshot, 'endturn')) {
           await this.act('endturn', null, decision.reason || '本回合不出牌', snapshot);
         } else {
+          log('模型给出的计划没有可执行步骤');
           await sleep(400);
         }
         this.plan = null;
         return;
       }
 
-      this.plan = { turn, steps: steps.slice(1), endturn: decision.endturn };
+      this.plan = {
+        scope,
+        steps: steps.slice(1),
+        endturn: snapshot.phase === 'combat' ? decision.endturn : false,
+        raw,
+      };
       const outcome = await this.act(steps[0].id, steps[0].target, decision.reason, snapshot);
-      if (!outcome?.ok) this.plan = null;
+      if (!outcome?.ok) this.interruptPlan();
       return;
     }
 
     await this.execute(decision, snapshot);
+  }
+
+  /** 计划被打断：保留原始输出与剩余步骤，供同房间下一次决策参考。 */
+  private interruptPlan(): void {
+    if (!this.plan) return;
+    this.lastDecision = { scope: this.plan.scope, raw: this.plan.raw, remaining: this.plan.steps };
+    this.plan = null;
   }
 
   /** 读不到状态：节流重试；连续失败到阈值就停，避免游戏退出后无限空转。 */
@@ -309,13 +356,26 @@ export class Agent {
     snapshot: ObserveSnapshot,
     texts: CardTextIndex,
     relics: Record<string, { title: string; description: string }>,
-  ): Promise<Decision> {
+    powers: PowerTextIndex,
+    potions: PotionTextIndex,
+  ): Promise<{ decision: Decision; raw: string }> {
+    const scope = this.planScope(snapshot);
+    const previous =
+      this.lastDecision &&
+      this.lastDecision.scope === scope &&
+      this.lastDecision.remaining &&
+      this.lastDecision.remaining.length > 0
+        ? { text: this.lastDecision.raw, remaining: this.lastDecision.remaining }
+        : undefined;
     const messages = buildMessages(this.promptView(snapshot), {
       history: this.history,
       lastCall: this.lastCall,
       memory: this.memory,
       texts,
       relics,
+      powers,
+      potions,
+      previous,
       blocked: [...this.blocked],
       plan: this.plan ? { steps: this.plan.steps, endturn: this.plan.endturn } : null,
       goal: this.options.goal?.(),
@@ -330,22 +390,23 @@ export class Agent {
         break;
       } catch (error) {
         log(`模型调用失败（第 ${attempt} 次）：${short((error as Error).message)}`);
-        if (attempt === 2) return { kind: 'wait', ms: 2000, reason: 'LLM 调用失败' };
+        if (attempt === 2) return { decision: { kind: 'wait', ms: 2000, reason: 'LLM 调用失败' }, raw: '' };
         await sleep(1500);
       }
     }
 
     log(`模型输出：${short(content, 260)}`);
+    this.lastDecision = { scope, raw: content, remaining: null };
 
     let decision: Decision;
     try {
       decision = parseDecision(content);
     } catch (error) {
       log(`决策解析失败：${short((error as Error).message)}`);
-      return fallbackDecision(snapshot, '模型输出无法解析', this.blocked);
+      return { decision: fallbackDecision(snapshot, '模型输出无法解析', this.blocked), raw: content };
     }
 
-    return this.validate(decision, snapshot);
+    return { decision: this.validate(decision, snapshot), raw: content };
   }
 
   /** 给模型看的快照：把本轮已失败的动作摘掉，避免它反复点同一个坏选项。 */
@@ -360,13 +421,6 @@ export class Agent {
 
   /** 校验模型给的 id / target 必须来自当前快照，防止幻觉和过期 id。 */
   private validate(decision: Decision, snapshot: ObserveSnapshot): Decision {
-    if (decision.kind === 'plan' && snapshot.phase !== 'combat') {
-      log('非战斗阶段收到 plan，按单项动作处理');
-      const first = decision.plays[0];
-      if (!first) return fallbackDecision(snapshot, '非战斗阶段收到空计划', this.blocked);
-      return this.validate({ kind: 'act', id: first.id, target: first.target, reason: decision.reason }, snapshot);
-    }
-
     if (decision.kind !== 'act') return decision;
 
     if (!this.isSelectable(snapshot, decision.id) || this.blocked.has(decision.id)) {
@@ -393,39 +447,52 @@ export class Agent {
     return decision;
   }
 
-  /** 过滤计划里当前不可执行的步骤（保留顺序），并拦截破坏性动作。 */
-  private validatePlan(plays: PlanStep[], snapshot: ObserveSnapshot): PlanStep[] {
+  /**
+   * 过滤计划里当前不可执行的步骤（保留顺序），并拦截破坏性动作。
+   * 战斗计划最多保持原长度（出牌顺序），非战斗计划最多 6 步；非战斗允许任意可选项 id。
+   */
+  private validatePlanSteps(plays: PlanStep[], snapshot: ObserveSnapshot): PlanStep[] {
+    const combat = snapshot.phase === 'combat';
     const selectable = [...(snapshot.options ?? []), ...(snapshot.also ?? [])].filter(
       (o) => o.enabled !== false && !this.blocked.has(o.id),
     );
     const used = new Set<string>();
     const valid: PlanStep[] = [];
     for (const step of plays) {
-      if (!step.id.startsWith('play:') && !step.id.startsWith('potion:use:')) {
-        log(`计划里混入非出牌动作，丢弃：${step.id}`);
+      if (!combat && valid.length >= 6) {
+        log('非战斗计划超过 6 步，剩余步骤丢弃');
+        break;
+      }
+      if (combat && !step.id.startsWith('play:') && !step.id.startsWith('potion:use:')) {
+        log(`战斗计划里混入非出牌动作，丢弃：${step.id}`);
+        continue;
+      }
+      if (!this.options.allowDestructive && DESTRUCTIVE_IDS.has(step.id)) {
+        log(`计划里包含破坏性动作，丢弃：${step.id}`);
+        continue;
+      }
+      if (!selectable.some((o) => o.id === step.id)) {
+        log(`计划步骤不可用，丢弃：${step.id}`);
         continue;
       }
 
-      let id: string | null = selectable.some((o) => o.id === step.id) ? step.id : null;
-
-      // 模型常把同一张牌的 uid 写两次：用同名、未入计划的牌替换，避免为此多问一次。
-      if (id && used.has(id)) {
+      let id = step.id;
+      // 同一 id 只执行一次；战斗里模型常把同一张牌的 uid 写两次，用同名牌替换。
+      if (used.has(id)) {
         const label = selectable.find((o) => o.id === id)?.label ?? '';
-        const replacement = selectable.find(
-          (o) => o.label === label && !used.has(o.id) && o.id.startsWith(step.id.slice(0, 5)) && o.enabled !== false,
-        );
+        const prefix = id.startsWith('play:') ? 'play:' : 'potion:use:';
+        const replacement = combat
+          ? selectable.find(
+              (o) => o.label === label && !used.has(o.id) && o.id.startsWith(prefix) && o.enabled !== false,
+            )
+          : undefined;
         if (replacement) {
           log(`计划里重复出现 ${id}，替换为同名牌 ${replacement.id}`);
           id = replacement.id;
         } else {
           log(`计划里重复出现 ${id} 且无同名替换，丢弃该步`);
-          id = null;
+          continue;
         }
-      }
-
-      if (!id) {
-        log(`计划步骤不可用，丢弃：${step.id}`);
-        continue;
       }
 
       used.add(id);
@@ -442,6 +509,99 @@ export class Agent {
   private isValidTarget(snapshot: ObserveSnapshot, target: string | null): boolean {
     if (!target) return true;
     return (snapshot.targets ?? []).some((t) => t.id === target);
+  }
+
+  /** 计划作用域：战斗按回合，其他按房间（幕+层）；无对局时按相位。 */
+  private planScope(snapshot: ObserveSnapshot): string {
+    if (snapshot.phase === 'combat') {
+      return `combat|${snapshot.run?.actFloor ?? ''}|${snapshot.combat?.turn ?? ''}`;
+    }
+    const run = snapshot.run;
+    if (run) return `room|${run.actIndex ?? ''}|${run.actFloor ?? ''}`;
+    return `phase|${snapshot.phase}`;
+  }
+
+  /**
+   * 把腰带药水合成可选项：桥的 observe 不输出 potion:*，只有 /api/act 支持。
+   * 仅战斗中合成，避免非战斗误用；桥以后若自己输出，这里不会重复添加。
+   */
+  private withPotionOptions(snapshot: ObserveSnapshot): ObserveSnapshot {
+    if (snapshot.phase !== 'combat') return snapshot;
+    const potions = snapshot.player?.potions ?? [];
+    if (potions.length === 0) return snapshot;
+    const existing = new Set([...(snapshot.options ?? []), ...(snapshot.also ?? [])].map((o) => o.id));
+    const extra: ObserveOption[] = [];
+    for (const potion of potions) {
+      const useId = `potion:use:${potion.slot}`;
+      if (!existing.has(useId)) {
+        existing.add(useId);
+        extra.push({
+          id: useId,
+          kind: 'potion',
+          label: potion.id,
+          data: { slot: potion.slot, potion: potion.id },
+        });
+      }
+      const discardId = `potion:discard:${potion.slot}`;
+      if (!existing.has(discardId)) {
+        existing.add(discardId);
+        extra.push({
+          id: discardId,
+          kind: 'potion',
+          label: `丢弃 ${potion.id}`,
+          data: { slot: potion.slot, potion: potion.id },
+        });
+      }
+    }
+    if (extra.length === 0) return snapshot;
+    return { ...snapshot, options: [...(snapshot.options ?? []), ...extra] };
+  }
+
+  /** 药水文本：腰带与选项里的药水 id → 中文名 + 静态说明（描述可能含未解析的 {Var}）。 */
+  private async collectPotionTexts(snapshot: ObserveSnapshot): Promise<PotionTextIndex> {
+    const ids = new Set<string>();
+    for (const potion of snapshot.player?.potions ?? []) ids.add(potion.id);
+    for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+      if (typeof option.data?.potion === 'string' && option.data.potion) ids.add(option.data.potion);
+    }
+
+    const missing = [...ids].filter((id) => !this.potionText.has(id));
+    for (let i = 0; i < missing.length; i += MAX_TEXT_IDS) {
+      const batch = missing.slice(i, i + MAX_TEXT_IDS);
+      try {
+        const keys = batch.flatMap((id) => [`${id}.title`, `${id}.description`]);
+        const response = await this.bridge.text(keys, 'potions');
+        if (!response.ok) {
+          log(`药水文本读取失败：${short(response.error ?? 'unknown')}`);
+          continue;
+        }
+        const byKey = new Map((response.texts ?? []).map((t) => [t.key.toLowerCase(), t.text]));
+        for (const id of batch) {
+          this.potionText.set(id, {
+            title: cleanText(byKey.get(`${id}.title`.toLowerCase()) ?? ''),
+            description: cleanText(byKey.get(`${id}.description`.toLowerCase()) ?? ''),
+          });
+        }
+      } catch (error) {
+        log(`药水文本读取异常：${short((error as Error).message)}`);
+      }
+    }
+
+    const out: PotionTextIndex = {};
+    for (const id of ids) {
+      const text = this.potionText.get(id);
+      if (text) out[id] = text;
+    }
+    return out;
+  }
+
+  /** 桥的 potion:use 只认敌人槽位；observe 的 enemy:<uid> 需要转成 target.data.slot。 */
+  private potionTarget(id: string, target: string | null, snapshot: ObserveSnapshot): string | null {
+    if (!id.startsWith('potion:use:') || !target || !target.startsWith('enemy:')) return target;
+    const slot = (snapshot.targets ?? []).find((t) => t.id === target)?.data?.slot;
+    if (typeof slot === 'number') return String(slot);
+    log(`药水目标 ${target} 没有槽位信息（桥未输出 data.slot），交给桥默认选第一个存活敌人`);
+    return null;
   }
 
   private async execute(decision: Decision, snapshot: ObserveSnapshot): Promise<void> {
@@ -496,7 +656,7 @@ export class Agent {
 
     log(`执行 ${id}${target ? ` → ${target}` : ''}（${reason}）`);
     try {
-      const outcome = await this.bridge.act(id, target);
+      const outcome = await this.bridge.act(id, this.potionTarget(id, target, snapshot));
       const result = `${outcome.status}${outcome.reason ? `：${short(outcome.reason, 80)}` : ''}`;
       this.history.push({ action: `act ${id}${target ? ` → ${target}` : ''}`, result });
       if (this.history.length > 12) this.history = this.history.slice(-12);
@@ -637,6 +797,55 @@ export class Agent {
     return out;
   }
 
+  /** 状态（buff）文本：玩家、队友与存活敌人的 powers 按 id 去重后取中文名 + 静态效果说明。 */
+  private async collectPowerTexts(snapshot: ObserveSnapshot): Promise<PowerTextIndex> {
+    const ids = new Set<string>();
+    const add = (value: unknown): void => {
+      if (typeof value !== 'string' || !value) return;
+      ids.add(value);
+    };
+
+    for (const power of snapshot.combat?.powers ?? []) add(power.id);
+    for (const ally of snapshot.allies ?? []) {
+      for (const power of ally.powers ?? []) add(power.id);
+    }
+    for (const target of snapshot.targets ?? []) {
+      const raw = target.data?.powers;
+      if (!Array.isArray(raw)) continue;
+      for (const power of raw as { id?: unknown }[]) add(power?.id);
+    }
+
+    // 描述是静态说明，与层数无关：按 id 缓存，查不到也记空（负缓存）避免每步重查。
+    const missing = [...ids].filter((id) => !this.powerText.has(id));
+    for (let i = 0; i < missing.length; i += MAX_TEXT_IDS) {
+      const batch = missing.slice(i, i + MAX_TEXT_IDS);
+      try {
+        const keys = batch.flatMap((id) => [`${id}.title`, `${id}.description`]);
+        const response = await this.bridge.text(keys, 'powers');
+        if (!response.ok) {
+          log(`状态文本读取失败：${short(response.error ?? 'unknown')}`);
+          continue;
+        }
+        const byKey = new Map((response.texts ?? []).map((t) => [t.key.toLowerCase(), t.text]));
+        for (const id of batch) {
+          this.powerText.set(id, {
+            title: cleanText(byKey.get(`${id}.title`.toLowerCase()) ?? ''),
+            description: cleanText(byKey.get(`${id}.description`.toLowerCase()) ?? ''),
+          });
+        }
+      } catch (error) {
+        log(`状态文本读取异常：${short((error as Error).message)}`);
+      }
+    }
+
+    const out: PowerTextIndex = {};
+    for (const id of ids) {
+      const text = this.powerText.get(id);
+      if (text) out[id] = text;
+    }
+    return out;
+  }
+
   /** 收集本步要展示的卡牌文本：战斗用 uid（实例当前值），其它屏用 id（模板）。 */
   private async collectTexts(snapshot: ObserveSnapshot): Promise<CardTextIndex> {
     const byUid: Record<string, CardTextInfo> = {};
@@ -688,6 +897,8 @@ export class Agent {
     };
 
     for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+      // 药水选项不是卡牌：文本走 potions 表，不在这里查 cards。
+      if (option.id.startsWith('potion:')) continue;
       // 商店里的遗物/药水不是卡牌，查 cards 表只会白跑。
       const category = typeof option.data?.category === 'string' ? option.data.category : '';
       if (category && category !== 'card' && category !== 'colorless') continue;

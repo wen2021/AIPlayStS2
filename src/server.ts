@@ -3,7 +3,8 @@ import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFi
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MAX_GOAL_CHARS, readGoal, writeGoal } from './goal.ts';
+import { MAX_GOAL_CHARS, listGoalGuides, loadGoalGuide, readGoal, writeGoal } from './goal.ts';
+import { isPaused, setPaused } from './control.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOST = '127.0.0.1';
@@ -24,6 +25,11 @@ let startedAt = 0;
 let seq = 0;
 let lines: LogLine[] = [];
 let partial = '';
+/** 本次模型调用的思考内容（流式拼接）：只给页面底部面板，不进日志列表。 */
+let thinkText = '';
+let thinkSeq = 0;
+let thinkActive = false;
+const THINK_TAG = '@@T@@';
 
 function pushLine(text: string): void {
   seq += 1;
@@ -40,15 +46,41 @@ function pump(chunk: Buffer): void {
   partial += chunk.toString('utf8');
   let at = partial.indexOf('\n');
   while (at >= 0) {
-    pushLine(partial.slice(0, at).replace(/\r$/, ''));
+    const line = partial.slice(0, at).replace(/\r$/, '');
     partial = partial.slice(at + 1);
     at = partial.indexOf('\n');
+    // 思考内容走专用标记：刷新底部面板，不写入日志列表和 ui-agent.log。
+    if (line === '@@T_RESET@@') {
+      thinkText = '';
+      thinkActive = true;
+      thinkSeq += 1;
+      continue;
+    }
+    if (line === '@@T_END@@') {
+      thinkActive = false;
+      thinkSeq += 1;
+      continue;
+    }
+    if (line.startsWith(THINK_TAG)) {
+      try {
+        thinkText += JSON.parse(line.slice(THINK_TAG.length)) as string;
+        thinkSeq += 1;
+      } catch {
+        /* 忽略坏行 */
+      }
+      continue;
+    }
+    pushLine(line);
   }
 }
 
 function startAgent(maxSteps: number): { ok: boolean; error?: string } {
   if (child) return { ok: false, error: 'agent 已在运行' };
   mkdirSync(LOG_DIR, { recursive: true });
+  setPaused(false);
+  thinkText = '';
+  thinkSeq = 0;
+  thinkActive = false;
   try {
     writeFileSync(CONTEXT_FILE, '');
   } catch {
@@ -69,6 +101,8 @@ function startAgent(maxSteps: number): { ok: boolean; error?: string } {
     pushLine(`[ui] agent 已退出（code=${code ?? ''}${signal ? `, signal=${signal}` : ''}）`);
     child = null;
     startedAt = 0;
+    thinkActive = false;
+    thinkSeq += 1;
   });
   proc.on('error', (error) => pushLine(`[ui] 启动失败：${error.message}`));
   return { ok: true };
@@ -77,6 +111,7 @@ function startAgent(maxSteps: number): { ok: boolean; error?: string } {
 function stopAgent(): { ok: boolean; error?: string } {
   if (!child) return { ok: false, error: 'agent 未运行' };
   pushLine('[ui] 停止 agent');
+  setPaused(false);
   child.kill();
   return { ok: true };
 }
@@ -121,7 +156,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     let size = 0;
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > 64 * 1024) req.destroy();
+      if (size > 256 * 1024) req.destroy();
       else chunks.push(chunk);
     });
     // 先收齐字节再整体按 UTF-8 解码，避免中文被 chunk 边界截断。
@@ -147,11 +182,35 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (path === '/api/status') {
     sendJson(res, 200, {
       running: child !== null,
+      paused: child !== null && isPaused(),
       pid: child?.pid ?? null,
       startedAt,
       lines: seq,
       logsDir: LOG_DIR,
     });
+    return;
+  }
+
+  if (path === '/api/goal/guides') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, error: '只支持 GET' });
+      return;
+    }
+    sendJson(res, 200, { guides: listGoalGuides() });
+    return;
+  }
+
+  if (path === '/api/goal/load-guide' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const parsed = body ? (JSON.parse(body) as { id?: unknown }) : {};
+      const id = typeof parsed.id === 'string' ? parsed.id : '';
+      const guide = loadGoalGuide(id);
+      pushLine(`[ui] 已载入${guide.name}攻略副本（${guide.text.length} 字），源文件未修改`);
+      sendJson(res, 200, { ok: true, id: guide.id, name: guide.name, text: guide.text, max: MAX_GOAL_CHARS });
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: (error as Error).message });
+    }
     return;
   }
 
@@ -192,6 +251,36 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (path === '/api/stop' && req.method === 'POST') {
     const result = stopAgent();
     sendJson(res, result.ok ? 200 : 409, result);
+    return;
+  }
+
+  if (path === '/api/pause' && req.method === 'POST') {
+    if (!child) {
+      sendJson(res, 409, { ok: false, error: 'agent 未运行' });
+      return;
+    }
+    setPaused(true);
+    pushLine('[ui] 暂停 agent（当前动作完成后生效）');
+    sendJson(res, 200, { ok: true, paused: true });
+    return;
+  }
+
+  if (path === '/api/resume' && req.method === 'POST') {
+    if (!child) {
+      sendJson(res, 409, { ok: false, error: 'agent 未运行' });
+      return;
+    }
+    setPaused(false);
+    pushLine('[ui] 继续 agent');
+    sendJson(res, 200, { ok: true, paused: false });
+    return;
+  }
+
+  if (path === '/api/thinking') {
+    const since = Number(url.searchParams.get('since') ?? -1);
+    const body: Record<string, unknown> = { seq: thinkSeq, active: thinkActive };
+    if (!Number.isFinite(since) || since !== thinkSeq) body.text = thinkText;
+    sendJson(res, 200, body);
     return;
   }
 

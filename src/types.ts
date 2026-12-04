@@ -21,6 +21,21 @@ export interface ObservePlayer {
   deck?: { id: string; upgraded?: boolean }[];
 }
 
+/** 多人局队友（observe 顶层 allies，单人/非战斗为空数组）。 */
+export interface ObserveAlly {
+  /** 网络 ID：桥按 ulong 输出，可能超出 JS 安全整数，只作展示，不要用于身份判断。 */
+  netId?: number;
+  /** 战斗内 Creature id；observe 的 targets 目前只有敌人，不要拿它拼目标 id。 */
+  combatId?: number | null;
+  character?: string;
+  hp?: number;
+  maxHp?: number;
+  block?: number;
+  /** false = 已死亡（桥仍保留该项）。 */
+  alive?: boolean;
+  powers?: { id: string; amount: number }[];
+}
+
 export interface ObserveCombat {
   turn?: number;
   phase?: number;
@@ -62,6 +77,8 @@ export interface ObserveSnapshot {
   also?: ObserveOption[];
   targets?: ObserveOption[];
   player?: ObservePlayer | null;
+  /** 队友（不含自己与宠物）；老版本桥没有该字段，按 undefined 处理。 */
+  allies?: ObserveAlly[];
   combat?: ObserveCombat | null;
   run?: {
     seed?: string;

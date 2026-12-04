@@ -5,18 +5,35 @@ export interface ChatMessage {
   content: string;
 }
 
+/** 思考内容的输出端：控制台底部的「本次思考」面板按流式更新。 */
+export interface ThinkingSink {
+  reset(): void;
+  chunk(text: string): void;
+  end(): void;
+}
+
 interface ChatOptions {
   /** 是否要求模型返回 JSON 对象（决策用 true，ping 用 false）。 */
   json?: boolean;
   maxTokens?: number;
 }
 
-/** DeepSeek Chat Completions 客户端（OpenAI 兼容协议）。 */
+interface ChatResult {
+  content: string;
+  reasoning: string;
+  truncated: boolean;
+  /** 失败信息用：流式下没有完整原文，只留摘要。 */
+  raw: string;
+}
+
+/** DeepSeek Chat Completions 客户端（OpenAI 兼容协议，流式读取）。 */
 export class LLM {
   private readonly config: Config;
+  private readonly sink?: ThinkingSink;
 
-  constructor(config: Config) {
+  constructor(config: Config, sink?: ThinkingSink) {
     this.config = config;
+    this.sink = sink;
   }
 
   async chat(messages: ChatMessage[], options: ChatOptions = {}): Promise<string> {
@@ -43,18 +60,22 @@ export class LLM {
     messages: ChatMessage[],
     options: ChatOptions,
     maxTokens: number,
-  ): Promise<{ content: string; truncated: boolean; raw: string }> {
+  ): Promise<ChatResult> {
     const body: Record<string, unknown> = {
       model: this.config.model,
       messages,
       temperature: this.config.temperature,
       max_tokens: maxTokens,
-      stream: false,
+      stream: true,
     };
     if (options.json) body.response_format = { type: 'json_object' };
     // 思考型模型默认关闭思考：实测 25s → 1.6s；需要推理质量时设 AGENT_THINKING=enabled。
     if (this.config.thinking === 'disabled' || this.config.thinking === 'enabled') {
       body.thinking = { type: this.config.thinking };
+    }
+    // 思考强度：.env 显式设置且思考未关闭时发送（各网关取值不同，不做白名单校验）。
+    if (this.config.reasoningEffort && this.config.thinking !== 'disabled') {
+      body.reasoning_effort = this.config.reasoningEffort;
     }
 
     const response = await fetch(`${this.config.baseUrl}/chat/completions`, {
@@ -67,16 +88,91 @@ export class LLM {
       signal: AbortSignal.timeout(90_000),
     });
 
-    const text = await response.text();
     if (!response.ok) {
+      const text = await response.text();
       throw new Error(`DeepSeek HTTP ${response.status}: ${text.slice(0, 300)}`);
     }
 
-    const data = JSON.parse(text) as {
-      choices?: { finish_reason?: string; message?: { content?: string } }[];
+    // 个别网关忽略 stream=true 直接回整段 JSON，这里兼容两种响应。
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      return this.parseWhole(await response.json());
+    }
+    if (!response.body) throw new Error('网关没有返回响应体');
+    return this.readStream(response.body);
+  }
+
+  /** 非流式回退：整段 JSON 一次解析。 */
+  private parseWhole(data: unknown): ChatResult {
+    const choice = (data as { choices?: { finish_reason?: string; message?: Record<string, string> }[] })
+      .choices?.[0];
+    const message = choice?.message ?? {};
+    const reasoning = message.reasoning_content ?? message.reasoning ?? '';
+    const content = message.content ?? '';
+    this.sink?.reset();
+    if (reasoning) this.sink?.chunk(reasoning);
+    this.sink?.end();
+    return {
+      content,
+      reasoning,
+      truncated: choice?.finish_reason === 'length',
+      raw: JSON.stringify(data).slice(0, 200),
     };
-    const content = data.choices?.[0]?.message?.content ?? '';
-    return { content, truncated: data.choices?.[0]?.finish_reason === 'length', raw: text };
+  }
+
+  /** SSE 流式解析：边收边把 reasoning_content 推给 sink，content 攒完再返回。 */
+  private async readStream(body: ReadableStream<Uint8Array>): Promise<ChatResult> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let content = '';
+    let reasoning = '';
+    let finish = '';
+    this.sink?.reset();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let at = buffer.indexOf('\n');
+        while (at >= 0) {
+          const line = buffer.slice(0, at).trim();
+          buffer = buffer.slice(at + 1);
+          at = buffer.indexOf('\n');
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload) as {
+              choices?: {
+                delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+                finish_reason?: string;
+              }[];
+            };
+            const choice = chunk.choices?.[0];
+            const delta = choice?.delta;
+            const piece = delta?.reasoning_content ?? delta?.reasoning;
+            if (piece) {
+              reasoning += piece;
+              this.sink?.chunk(piece);
+            }
+            if (delta?.content) content += delta.content;
+            if (choice?.finish_reason) finish = choice.finish_reason;
+          } catch {
+            /* 忽略非 JSON 心跳行 */
+          }
+        }
+      }
+    } finally {
+      this.sink?.end();
+      reader.releaseLock();
+    }
+    return {
+      content,
+      reasoning,
+      truncated: finish === 'length',
+      raw: `finish=${finish || 'unknown'} reasoning=${reasoning.length}字`,
+    };
   }
 
   /** 连通性自检：只发一句话，验证 key / baseUrl / model 是否可用。 */

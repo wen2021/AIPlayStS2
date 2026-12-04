@@ -10,6 +10,8 @@ export interface Config {
   maxTokens: number;
   /** 思考开关：disabled / enabled / default（default 不发送该参数）。 */
   thinking: string;
+  /** 思考强度（reasoning_effort）：如 low / medium / high；空 = 不发送，按网关默认。 */
+  reasoningEffort: string;
   /** 是否允许会丢弃当前存档的破坏性动作（默认禁止）。 */
   allowDestructive: boolean;
 }
@@ -43,6 +45,7 @@ export function loadConfig(): Config {
     maxSteps: readNumber('AGENT_MAX_STEPS', 500),
     maxTokens: readNumber('AGENT_MAX_TOKENS', 4000),
     thinking: (readEnv('AGENT_THINKING') ?? 'disabled').toLowerCase(),
+    reasoningEffort: (readEnv('AGENT_REASONING_EFFORT') ?? '').toLowerCase(),
     allowDestructive: (readEnv('AGENT_ALLOW_DESTRUCTIVE') ?? 'false').toLowerCase() === 'true',
   };
 }

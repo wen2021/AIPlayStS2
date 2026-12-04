@@ -1,6 +1,7 @@
 import { Agent } from './agent.ts';
 import { BridgeClient } from './bridge.ts';
 import { loadConfig, maskKey } from './config.ts';
+import { isPaused } from './control.ts';
 import { buildMessages } from './context.ts';
 import { readGoal } from './goal.ts';
 import { LLM } from './llm.ts';
@@ -50,6 +51,7 @@ function printHelp(): void {
   AGENT_MAX_STEPS     默认 500
   AGENT_MAX_TOKENS    单次决策最大输出 token（默认 4000，含思维链；被截断时自动加倍重试一次）
   AGENT_THINKING      思考开关 disabled（默认，快）/ enabled / default（不发送参数）
+  AGENT_REASONING_EFFORT  思考强度（如 low/medium/high；留空不发送，按网关支持填）
   AGENT_ALLOW_DESTRUCTIVE  默认 false；为 true 时允许 menu:abandon / quit:main_menu
 
 前置条件:
@@ -70,7 +72,11 @@ async function main(): Promise<void> {
   log(`GameBridge: ${config.bridgeUrl}`);
   log(`DeepSeek: ${config.baseUrl} | 模型 ${config.model} | 密钥 ${maskKey(config.apiKey)}`);
 
-  const llm = new LLM(config);
+  const llm = new LLM(config, args.ping ? undefined : {
+    reset: () => process.stdout.write('@@T_RESET@@\n'),
+    chunk: (text) => process.stdout.write(`@@T@@${JSON.stringify(text)}\n`),
+    end: () => process.stdout.write('@@T_END@@\n'),
+  });
 
   if (args.ping) {
     const reply = await llm.ping();
@@ -103,7 +109,12 @@ async function main(): Promise<void> {
   const maxSteps = args.once ? 1 : (args.maxSteps ?? config.maxSteps);
   const goal = readGoal();
   if (goal) log(`已加载用户目标（${goal.length} 字）：${short(goal, 100)}`);
-  const agent = new Agent(bridge, llm, { maxSteps, allowDestructive: config.allowDestructive, goal: readGoal });
+  const agent = new Agent(bridge, llm, {
+    maxSteps,
+    allowDestructive: config.allowDestructive,
+    goal: readGoal,
+    paused: isPaused,
+  });
 
   process.on('SIGINT', () => {
     log('收到 Ctrl+C，正在收尾（当前动作执行完后退出）');

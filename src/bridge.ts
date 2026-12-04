@@ -56,7 +56,7 @@ export class BridgeClient {
     return this.get<CardTextResponse>(`/api/card-text?${query.toString()}`);
   }
 
-  /** 任意表的 loc key 文本（遗物/药水等）；缺失变量的描述会保留 {Var} 占位符。 */
+  /** 任意表的 loc key 文本（遗物/药水/能力等）；缺失变量的描述会保留 {Var} 占位符。 */
   text(keys: string[], table: string): Promise<TextLookupResponse> {
     const query = new URLSearchParams();
     query.set('keys', keys.join(','));
