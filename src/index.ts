@@ -85,7 +85,7 @@ function printHelp(): void {
   AGENT_KNOWLEDGE     跨局知识演化 off（默认）/ read（只注入）/ write（只复盘）/ full
   AGENT_KNOWLEDGE_DIR 知识库目录，默认仓库内 knowledge/
   AGENT_KNOWLEDGE_MAX_CHARS / TOP_N / MIN_CONFIDENCE / AUTO_APPROVE / MAX_ACTIVE / KEEP_RUNS
-  AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS  复盘调用输出上限，默认 2000
+  AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS  复盘调用输出上限，默认 3000
 
 知识相关命令:
   --reflect <runId>              对指定对局重跑复盘（需要模型 key）

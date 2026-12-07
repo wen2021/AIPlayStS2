@@ -79,7 +79,7 @@ export function loadConfig(): Config {
       autoApprove: (readEnv('AGENT_KNOWLEDGE_AUTO_APPROVE') ?? 'false').toLowerCase() === 'true',
       maxActive: readNumber('AGENT_KNOWLEDGE_MAX_ACTIVE', 40),
       keepRuns: readNumber('AGENT_KNOWLEDGE_KEEP_RUNS', 20),
-      reflectMaxTokens: readNumber('AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS', 2000),
+      reflectMaxTokens: readNumber('AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS', 3000),
     },
   };
 }
