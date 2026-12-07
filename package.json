@@ -13,6 +13,7 @@
     "once": "node src/index.ts --once",
     "dry": "node src/index.ts --dry-run",
     "ping": "node src/index.ts --ping",
+    "test": "node --test test/knowledge.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

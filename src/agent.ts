@@ -1,8 +1,12 @@
 import type { BridgeClient } from './bridge.ts';
-import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry, type PotionTextIndex, type PowerTextIndex } from './context.ts';
+import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry, type LessonView, type PotionTextIndex, type PowerTextIndex } from './context.ts';
 import { writeContext } from './contextlog.ts';
 import { fallbackDecision, parseDecision, type Decision, type PlanStep } from './decision.ts';
+import type { KnowledgeSettings } from './config.ts';
+import { buildTags, readLessons, selectLessons } from './knowledge.ts';
 import type { LLM } from './llm.ts';
+import { reflectOnRun } from './reflect.ts';
+import { RunLog, type EndReason, type RunResult } from './runlog.ts';
 import type { ActionOutcome, CardTextInfo, ObserveOption, ObserveSnapshot, PilesPayload } from './types.ts';
 import { clamp, log, short, sleep } from './util.ts';
 
@@ -14,6 +18,8 @@ interface AgentOptions {
   goal?: () => string;
   /** 暂停标记：为 true 时停在主循环里等待，不再读状态/调模型（当前动作会先执行完）。 */
   paused?: () => boolean;
+  /** 跨局知识演化配置（off / read / write / full）。 */
+  knowledge: KnowledgeSettings;
 }
 
 /** 会丢弃/放弃当前存档的动作；默认不允许模型自行选择。 */
@@ -87,11 +93,20 @@ export class Agent {
   private readonly bridge: BridgeClient;
   private readonly llm: LLM;
   private readonly options: AgentOptions;
+  /** 本局事实日志：off 模式下不启动，纯旁路，不影响决策。 */
+  private readonly runlog: RunLog;
+  private lastSnapshot: ObserveSnapshot | null = null;
+  private lastRunSeed: string | null = null;
+  private lastActIndex: number | null = null;
+  private lastFloor: number | null = null;
+  private lastWin: boolean | null = null;
+  private endReason: EndReason = 'unknown';
 
   constructor(bridge: BridgeClient, llm: LLM, options: AgentOptions) {
     this.bridge = bridge;
     this.llm = llm;
     this.options = options;
+    this.runlog = new RunLog(options.knowledge.dir, options.knowledge.keepRuns, options.knowledge.enabled);
   }
 
   get stepCount(): number {
@@ -100,6 +115,7 @@ export class Agent {
 
   stop(): void {
     this.running = false;
+    this.endReason = 'stopped';
   }
 
   async run(): Promise<void> {
@@ -119,6 +135,16 @@ export class Agent {
       }
       await this.iteration();
     }
+
+    // 循环退出统一收尾：覆盖局终、stop()、max_steps、读状态失败、卡相位五类退出。
+    const result: RunResult = this.lastWin === true ? 'win' : this.lastWin === false ? 'lose' : 'abort';
+    const reason: EndReason =
+      this.endReason !== 'unknown'
+        ? this.endReason
+        : this.steps >= this.options.maxSteps
+          ? 'max_steps'
+          : 'stopped';
+    await this.finalizeRun(result, reason, true);
   }
 
   private async iteration(): Promise<void> {
@@ -141,6 +167,9 @@ export class Agent {
     }
 
     this.observeFailures = 0;
+    this.lastSnapshot = snapshot;
+    // 事实层：开新局 / 换幕 / 回主菜单（重启）都在这里判断并落盘。
+    await this.trackRun(snapshot);
     // 相位/回合变化时清空失败屏蔽：新回合里同一张牌是新的机会。
     const phaseKey = `${snapshot.phase}|${snapshot.combat?.turn ?? ''}|${snapshot.run?.actFloor ?? ''}`;
     if (phaseKey !== this.blockedKey) {
@@ -181,6 +210,12 @@ export class Agent {
         }
         if (stuckMs > (emptyUnhandled ? 180000 : 300000)) {
           log(`同一相位停留超过 ${emptyUnhandled ? 3 : 5} 分钟且无进展，停止运行（${stuckKey}）`);
+          this.runlog.event({
+            t: 'anomaly',
+            text: `同一相位 ${stuckKey} 停留超过 ${emptyUnhandled ? 3 : 5} 分钟且无进展`,
+            phase: snapshot.phase,
+          });
+          this.endReason = 'stuck';
           this.running = false;
           return;
         }
@@ -225,6 +260,13 @@ export class Agent {
     if (snapshot.end?.hasRunEnded) {
       log(`检测到局终（${snapshot.end.win ? '胜利' : '失败'}）`);
       this.memory.push(`局终：${snapshot.end.win ? '胜利' : '失败'}`);
+      this.lastWin = snapshot.end.win === true;
+      this.endReason = 'game_over';
+      this.runlog.event({
+        t: 'run_end_detected',
+        win: this.lastWin,
+        floor: snapshot.run?.actFloor ?? null,
+      });
       this.running = false;
       return;
     }
@@ -238,6 +280,12 @@ export class Agent {
       !this.blocked.has('endturn')
     ) {
       log(`本回合已有 ${this.playFailuresThisTurn} 张牌打出失败，费用/可打出状态可能不准，直接结束回合`);
+      this.runlog.event({
+        t: 'anomaly',
+        text: `本回合已有 ${this.playFailuresThisTurn} 张牌打出失败，强制结束回合`,
+        phase: snapshot.phase,
+        floor: snapshot.run?.actFloor ?? null,
+      });
       this.plan = null;
       await this.act('endturn', null, '多张牌打不出去，收敛结束回合', snapshot);
       return;
@@ -300,8 +348,21 @@ export class Agent {
     }
 
     // 2) 没有计划：问模型。
-    const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions);
+    const lessons = this.collectLessons(snapshot, texts);
+    const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions, lessons);
     this.steps += 1;
+    this.runlog.event({
+      t: 'decision',
+      phase: snapshot.phase,
+      floor: snapshot.run?.actFloor ?? null,
+      turn: snapshot.combat?.turn ?? null,
+      kind: decision.kind,
+      detail: describeDecision(decision),
+      hp: snapshot.player?.hp ?? null,
+      block: snapshot.player?.block ?? null,
+      energy: snapshot.combat?.energy ?? null,
+      deckCount: snapshot.player?.deckCount ?? null,
+    });
 
     if (decision.kind === 'plan') {
       const steps = this.validatePlanSteps(decision.plays, snapshot);
@@ -337,6 +398,118 @@ export class Agent {
     this.plan = null;
   }
 
+  /**
+   * 事实层：检测局边界（换局/换幕/回主菜单）并记录状态。
+   * off 模式完全不写盘；纯旁路，不影响任何决策。
+   */
+  private async trackRun(snapshot: ObserveSnapshot): Promise<void> {
+    if (this.options.knowledge.enabled === 'off') return;
+
+    const seed = snapshot.run?.seed ?? null;
+    const actIndex = typeof snapshot.run?.actIndex === 'number' ? snapshot.run.actIndex : null;
+    const floor = typeof snapshot.run?.actFloor === 'number' ? snapshot.run.actFloor : null;
+    const hasRun = seed !== null || floor !== null;
+
+    if (this.runlog.started && !this.runlog.done) {
+      const seedChanged = seed !== null && this.lastRunSeed !== null && seed !== this.lastRunSeed;
+      const actBack = actIndex !== null && this.lastActIndex !== null && actIndex < this.lastActIndex;
+      const floorBack = floor !== null && this.lastFloor !== null && floor < this.lastFloor;
+      const backToMenu = snapshot.phase === 'menu';
+      if (seedChanged || actBack || floorBack || backToMenu) {
+        log('检测到对局边界变化，先结算上一局');
+        await this.finalizeRun('abort', 'restarted', true);
+        this.lastRunSeed = null;
+        this.lastActIndex = null;
+        this.lastFloor = null;
+        if (snapshot.phase === 'menu') return;
+      }
+    }
+
+    if (!this.runlog.started && hasRun) this.startRun(snapshot);
+    if (!this.runlog.started) return;
+
+    if (actIndex !== null && actIndex !== this.lastActIndex) {
+      this.runlog.event({ t: 'act_change', actIndex, floor });
+    }
+    if (floor !== null && floor !== this.lastFloor) {
+      this.runlog.event({
+        t: 'state',
+        floor,
+        actIndex,
+        hp: snapshot.player?.hp ?? null,
+        maxHp: snapshot.player?.maxHp ?? null,
+        deck: snapshot.player?.deck ?? null,
+        relics: (snapshot.player?.relics ?? []).map((r) => r.id),
+        potions: (snapshot.player?.potions ?? []).map((p) => p.id),
+      });
+    }
+    this.lastRunSeed = seed ?? this.lastRunSeed;
+    this.lastActIndex = actIndex ?? this.lastActIndex;
+    this.lastFloor = floor ?? this.lastFloor;
+  }
+
+  private startRun(snapshot: ObserveSnapshot): void {
+    const floor = snapshot.run?.actFloor ?? 0;
+    const partialStart = snapshot.phase !== 'menu' && floor > 1;
+    const runId = this.runlog.start({
+      character: snapshot.player?.character ?? null,
+      seed: snapshot.run?.seed ?? null,
+      netMode: snapshot.run?.netMode ?? null,
+      partialStart,
+    });
+    this.lastRunSeed = snapshot.run?.seed ?? null;
+    this.lastActIndex = typeof snapshot.run?.actIndex === 'number' ? snapshot.run.actIndex : null;
+    this.lastFloor = typeof snapshot.run?.actFloor === 'number' ? snapshot.run.actFloor : null;
+    log(`本局记录开始：${runId}${partialStart ? '（局中启动）' : ''}`);
+  }
+
+  /** 结算本局：先落盘事实，再按 write/full 模式触发一次复盘（失败不影响退出）。 */
+  private async finalizeRun(result: RunResult, reason: EndReason, reflect: boolean): Promise<void> {
+    if (!this.runlog.started || this.runlog.done) return;
+    const summary = this.runlog.finalize(result, reason, this.lastSnapshot ?? undefined);
+    if (!summary) return;
+    log(`本局记录完成：${summary.runId}（${result}/${reason}，到达第 ${summary.floorReached} 层）`);
+    const mode = this.options.knowledge.enabled;
+    if (reflect && (mode === 'write' || mode === 'full')) {
+      await reflectOnRun(this.llm, summary, this.options.knowledge);
+    }
+  }
+
+  /** 跨局经验：每轮现读，控制台批准后下一次决策即生效；off/write 不注入。 */
+  private collectLessons(snapshot: ObserveSnapshot, texts: CardTextIndex): LessonView[] {
+    const mode = this.options.knowledge.enabled;
+    if (mode !== 'read' && mode !== 'full') return [];
+    try {
+      const all = readLessons(this.options.knowledge.dir);
+      if (all.length === 0) return [];
+      const picked = selectLessons(
+        all,
+        buildTags(snapshot, texts),
+        {
+          character: snapshot.player?.character ?? null,
+          netMode: snapshot.run?.netMode ?? null,
+          phase: snapshot.phase,
+          act: (snapshot.run?.actIndex ?? 0) + 1,
+        },
+        this.options.knowledge,
+      );
+      if (picked.length === 0) return [];
+      this.runlog.event({ t: 'injected', ids: picked.map((l) => l.id), phase: snapshot.phase });
+      return picked.map((l) => ({
+        kind: l.kind,
+        phase: l.scope.phase,
+        act: l.scope.act,
+        claim: l.claim,
+        detail: l.detail,
+        evidence: l.evidence,
+        confidence: l.confidence,
+      }));
+    } catch (error) {
+      log(`读取跨局经验失败（忽略）：${short((error as Error).message)}`);
+      return [];
+    }
+  }
+
   /** 读不到状态：节流重试；连续失败到阈值就停，避免游戏退出后无限空转。 */
   private async onObserveFailure(reason: string): Promise<void> {
     this.observeFailures += 1;
@@ -345,6 +518,8 @@ export class Agent {
     }
     if (this.observeFailures >= 20) {
       log('连续 20 次读不到游戏状态，停止运行（游戏可能已退出，请确认后重启）');
+      this.runlog.event({ t: 'anomaly', text: `连续 20 次读不到游戏状态：${reason}` });
+      this.endReason = 'observe_failed';
       this.running = false;
       return;
     }
@@ -358,6 +533,7 @@ export class Agent {
     relics: Record<string, { title: string; description: string }>,
     powers: PowerTextIndex,
     potions: PotionTextIndex,
+    lessons: LessonView[],
   ): Promise<{ decision: Decision; raw: string }> {
     const scope = this.planScope(snapshot);
     const previous =
@@ -376,6 +552,7 @@ export class Agent {
       powers,
       potions,
       previous,
+      lessons,
       blocked: [...this.blocked],
       plan: this.plan ? { steps: this.plan.steps, endturn: this.plan.endturn } : null,
       goal: this.options.goal?.(),
@@ -662,6 +839,15 @@ export class Agent {
       if (this.history.length > 12) this.history = this.history.slice(-12);
 
       log(`结果 ${outcome.status}${outcome.reason ? `（${short(outcome.reason, 100)}）` : ''}`);
+      this.runlog.event({
+        t: 'action',
+        id,
+        target,
+        status: outcome.status,
+        reason: outcome.reason ?? null,
+        phase: snapshot.phase,
+        floor: snapshot.run?.actFloor ?? null,
+      });
 
       if (outcome.ok) {
         this.consecutiveFailures = 0;
@@ -679,6 +865,13 @@ export class Agent {
           if (count >= 2) {
             this.blocked.add(id);
             log(`动作 ${id} 已失败 ${count} 次，本轮内屏蔽`);
+            this.runlog.event({
+              t: 'anomaly',
+              text: `动作 ${id} 已失败 ${count} 次，本轮屏蔽`,
+              phase: snapshot.phase,
+              floor: snapshot.run?.actFloor ?? null,
+              id,
+            });
           }
         }
       }
@@ -747,7 +940,16 @@ export class Agent {
     else if (id.startsWith('event:')) note = `事件：${option?.data?.titleKey ?? option?.data?.textKey ?? label}`;
     else if (id.startsWith('potion:use:')) note = `使用药水：${label}`;
 
-    if (note) this.memory.push(prefix + note);
+    if (note) {
+      this.memory.push(prefix + note);
+      this.runlog.event({
+        t: 'key_decision',
+        floor: typeof floor === 'number' ? floor : null,
+        kind: decisionKind(id),
+        label: note,
+        phase: snapshot.phase,
+      });
+    }
     if (this.memory.length > 40) this.memory = this.memory.slice(-40);
   }
 
@@ -761,6 +963,12 @@ export class Agent {
     if (!this.lastCombatHp || typeof hp !== 'number') return;
     if (hp !== this.lastCombatHp) {
       this.memory.push(`战斗结束：HP ${this.lastCombatHp} → ${hp}`);
+      this.runlog.event({
+        t: 'combat_end',
+        floor: snapshot.run?.actFloor ?? null,
+        hpBefore: this.lastCombatHp,
+        hpAfter: hp,
+      });
       this.lastCombatHp = null;
     }
   }
@@ -958,4 +1166,29 @@ function renderPiles(piles: PilesPayload): string {
     `弃牌堆: ${fmt(piles.discard)}`,
     `消耗堆: ${fmt(piles.exhaust)}`,
   ].join('\n');
+}
+
+/** 决策压成一行，写入本局事件流（复盘输入）。 */
+function describeDecision(decision: Decision): string {
+  if (decision.kind === 'act') return `${decision.id}${decision.target ? ` → ${decision.target}` : ''}`;
+  if (decision.kind === 'plan') {
+    const plays = decision.plays.map((p) => `${p.id}${p.target ? ` → ${p.target}` : ''}`).join('，');
+    return `${plays}${decision.endturn ? '，endturn' : ''}`;
+  }
+  if (decision.kind === 'call') return `call ${decision.api}`;
+  return `wait ${decision.ms}`;
+}
+
+/** 关键决定的类别标签（与 onApplied 的 note 分类一致）。 */
+function decisionKind(id: string): string {
+  if (id.startsWith('card:')) return 'card_pick';
+  if (id.startsWith('card_select:')) return 'card_select';
+  if (id.startsWith('shop:')) return 'shop_buy';
+  if (id.startsWith('rest:')) return 'rest';
+  if (id.startsWith('relic:')) return 'relic_pick';
+  if (id.startsWith('treasure:')) return 'treasure';
+  if (id.startsWith('map:')) return 'route';
+  if (id.startsWith('event:')) return 'event';
+  if (id.startsWith('potion:')) return 'potion';
+  return 'other';
 }

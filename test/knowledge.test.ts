@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildTags,
+  clampNewConfidence,
+  recomputeConfidence,
+  renderLessons,
+  sanitizeTags,
+  selectLessons,
+  shouldArchive,
+  type KnowledgeConfig,
+  type Lesson,
+} from '../src/knowledge.ts';
+import { validateReflect } from '../src/reflect.ts';
+import type { CardTextIndex } from '../src/context.ts';
+import type { ObserveSnapshot } from '../src/types.ts';
+
+const cfg: KnowledgeConfig = {
+  enabled: 'full',
+  dir: 'knowledge',
+  maxChars: 1200,
+  topN: 8,
+  minConfidence: 0.6,
+  autoApprove: false,
+  maxActive: 40,
+  keepRuns: 20,
+  reflectMaxTokens: 2000,
+};
+
+function lesson(over: Partial<Lesson> = {}): Lesson {
+  return {
+    id: 'L-20260101-001',
+    createdAt: new Date().toISOString(),
+    runId: 'run',
+    character: 'IRONCLAD',
+    netMode: 'single',
+    gameVersion: 'unknown',
+    kind: 'strategy',
+    scope: { phase: 'combat', act: 1, tags: ['enemy:JAW_WORM'] },
+    claim: '测试结论',
+    detail: '',
+    evidence: '第1幕第3层观察',
+    confidence: 0.7,
+    confirm: 0,
+    contradict: 0,
+    status: 'active',
+    mergedInto: null,
+    lastUsedAt: null,
+    ...over,
+  };
+}
+
+test('sanitizeTags 只保留白名单前缀并去重', () => {
+  assert.deepEqual(sanitizeTags(['card:BASH', 'bogus:X', 'card:BASH', 'power:STRENGTH', 'enemy:JAW_WORM']), [
+    'card:BASH',
+    'power:STRENGTH',
+    'enemy:JAW_WORM',
+  ]);
+  assert.deepEqual(sanitizeTags('not-array'), []);
+});
+
+test('置信度：新条目裁到 [0.2,0.9]，既有条目按确认/推翻重算', () => {
+  assert.equal(clampNewConfidence(0.99), 0.9);
+  assert.equal(clampNewConfidence(0.05), 0.2);
+  assert.equal(recomputeConfidence(0, 0), 0.5);
+  assert.equal(recomputeConfidence(2, 0), 0.8);
+  assert.equal(recomputeConfidence(0, 2), 0.05, '下限 0.05');
+  assert.equal(recomputeConfidence(10, 0), 0.95);
+});
+
+test('selectLessons 过滤 pending / 角色 / 模式 / 低置信', () => {
+  const all = [
+    lesson({ id: 'L-1' }),
+    lesson({ id: 'L-2', status: 'pending' }),
+    lesson({ id: 'L-3', character: 'SILENT' }),
+    lesson({ id: 'L-4', netMode: 'coop' }),
+    lesson({ id: 'L-5', confidence: 0.4 }),
+    lesson({ id: 'L-6', character: '*' }),
+  ];
+  const picked = selectLessons(all, new Set(['enemy:JAW_WORM']), {
+    character: 'IRONCLAD',
+    netMode: 'single',
+    phase: 'combat',
+    act: 1,
+  }, cfg);
+  const ids = picked.map((l) => l.id);
+  assert.ok(ids.includes('L-1'));
+  assert.ok(ids.includes('L-6'), '通配角色应命中');
+  assert.ok(!ids.includes('L-2'));
+  assert.ok(!ids.includes('L-3'));
+  assert.ok(!ids.includes('L-4'), 'coop 经验不进单人局');
+  assert.ok(!ids.includes('L-5'));
+});
+
+test('selectLessons 受 topN 与字符预算限制', () => {
+  const many = Array.from({ length: 12 }, (_, i) =>
+    lesson({ id: `L-${String(i).padStart(2, '0')}`, claim: '很长的结论'.repeat(10) }),
+  );
+  const top = selectLessons(many, new Set(), {
+    character: 'IRONCLAD',
+    netMode: 'single',
+    phase: 'combat',
+    act: 1,
+  }, { ...cfg, topN: 3, maxChars: 100000 });
+  assert.equal(top.length, 3);
+
+  const budget = selectLessons(many, new Set(), {
+    character: 'IRONCLAD',
+    netMode: 'single',
+    phase: 'combat',
+    act: 1,
+  }, { ...cfg, topN: 12, maxChars: 200 });
+  assert.ok(budget.length < 12, '字符预算应截断');
+});
+
+test('selectLessons 同分按 id 稳定排序', () => {
+  const all = [lesson({ id: 'L-B' }), lesson({ id: 'L-A' })];
+  const ctx = { character: 'IRONCLAD', netMode: 'single', phase: 'combat', act: 1 };
+  const first = selectLessons(all, new Set(), ctx, cfg).map((l) => l.id);
+  const second = selectLessons([...all].reverse(), new Set(), ctx, cfg).map((l) => l.id);
+  assert.deepEqual(first, second);
+});
+
+test('buildTags 从快照提取卡牌/遗物/药水/状态/意图/事件', () => {
+  const snapshot: ObserveSnapshot = {
+    ok: true,
+    phase: 'combat',
+    options: [{ id: 'play:11' }, { id: 'event:0', data: { titleKey: 'EVENT_X' } }],
+    player: {
+      character: 'IRONCLAD',
+      deck: [{ id: 'BASH' }],
+      relics: [{ id: 'BURNING_BLOOD' }],
+      potions: [{ slot: 0, id: 'FIRE_POTION' }],
+    },
+    combat: { powers: [{ id: 'STRENGTH', amount: 2 }] },
+    targets: [{ id: 'enemy:1', data: { intent: 'attack', powers: [{ id: 'VULNERABLE', amount: 1 }] } }],
+  };
+  const texts: CardTextIndex = {
+    byUid: { '11': { id: 'STRIKE_IRONCLAD', found: true } },
+    byId: {},
+  };
+  const tags = buildTags(snapshot, texts);
+  for (const tag of ['card:STRIKE_IRONCLAD', 'card:BASH', 'relic:BURNING_BLOOD', 'potion:FIRE_POTION', 'power:STRENGTH', 'power:VULNERABLE', 'intent:attack', 'event:EVENT_X']) {
+    assert.ok(tags.has(tag), `缺少标签 ${tag}`);
+  }
+  assert.ok(![...tags].some((t) => t.startsWith('enemy:')), '敌人身份未确认前不应生成 enemy 标签');
+});
+
+test('renderLessons 输出带依据与置信度的一行', () => {
+  const text = renderLessons([lesson({ claim: '结论A', evidence: '证据B', confidence: 0.7 })]);
+  assert.match(text, /结论A/);
+  assert.match(text, /依据：证据B/);
+  assert.match(text, /置信 0\.7/);
+});
+
+test('validateReflect 丢弃非法 JSON，非法条目单独过滤', () => {
+  assert.equal(validateReflect('not json'), null);
+  assert.equal(validateReflect('{}'), null);
+
+  const ok = validateReflect(
+    JSON.stringify({
+      lessons: [
+        {
+          character: 'IRONCLAD',
+          kind: 'strategy',
+          scope: { phase: 'combat', act: 1, tags: ['card:BASH', 'bad:X'] },
+          claim: 'x'.repeat(80),
+          detail: 'y'.repeat(300),
+          evidence: '第1幕观察',
+          confidence: 2,
+        },
+        { kind: 'bogus', claim: '被丢弃', evidence: '证据' },
+        { kind: 'mechanic', claim: '无证据' },
+      ],
+      verdicts: [{ id: 'L-1', verdict: 'confirm', note: 'ok' }, { id: 'L-2', verdict: 'bad' }],
+    }),
+  );
+  assert.ok(ok);
+  assert.equal(ok.lessons.length, 1);
+  assert.equal(ok.lessons[0].claim.length, 60);
+  assert.equal(ok.lessons[0].detail.length, 200);
+  assert.equal(ok.lessons[0].confidence, 0.9);
+  assert.deepEqual(ok.lessons[0].scope.tags, ['card:BASH']);
+  assert.equal(ok.verdicts.length, 1);
+});
+
+test('shouldArchive：推翻两次或置信过低才归档', () => {
+  assert.equal(shouldArchive(lesson({ contradict: 2 })), true);
+  assert.equal(shouldArchive(lesson({ confidence: 0.2 })), true);
+  assert.equal(shouldArchive(lesson({ contradict: 1, confidence: 0.6 })), false);
+});

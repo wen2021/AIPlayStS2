@@ -1,3 +1,22 @@
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** 项目根目录：知识库相对路径以它为基准，不受启动时 cwd 影响。 */
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+/** 跨局知识演化配置（默认 off；read 只注入，write 只复盘，full 两者都开）。 */
+export interface KnowledgeSettings {
+  enabled: string;
+  dir: string;
+  maxChars: number;
+  topN: number;
+  minConfidence: number;
+  autoApprove: boolean;
+  maxActive: number;
+  keepRuns: number;
+  reflectMaxTokens: number;
+}
+
 /** 运行配置（全部来自环境变量或 .env，不硬编码密钥）。 */
 export interface Config {
   apiKey: string;
@@ -14,6 +33,7 @@ export interface Config {
   reasoningEffort: string;
   /** 是否允许会丢弃当前存档的破坏性动作（默认禁止）。 */
   allowDestructive: boolean;
+  knowledge: KnowledgeSettings;
 }
 
 function readEnv(name: string): string | undefined {
@@ -47,6 +67,20 @@ export function loadConfig(): Config {
     thinking: (readEnv('AGENT_THINKING') ?? 'disabled').toLowerCase(),
     reasoningEffort: (readEnv('AGENT_REASONING_EFFORT') ?? '').toLowerCase(),
     allowDestructive: (readEnv('AGENT_ALLOW_DESTRUCTIVE') ?? 'false').toLowerCase() === 'true',
+    knowledge: {
+      enabled: (readEnv('AGENT_KNOWLEDGE') ?? 'off').toLowerCase(),
+      dir: (() => {
+        const value = readEnv('AGENT_KNOWLEDGE_DIR') ?? 'knowledge';
+        return isAbsolute(value) ? value : join(ROOT, value);
+      })(),
+      maxChars: readNumber('AGENT_KNOWLEDGE_MAX_CHARS', 1200),
+      topN: readNumber('AGENT_KNOWLEDGE_TOP_N', 8),
+      minConfidence: readNumber('AGENT_KNOWLEDGE_MIN_CONFIDENCE', 0.6),
+      autoApprove: (readEnv('AGENT_KNOWLEDGE_AUTO_APPROVE') ?? 'false').toLowerCase() === 'true',
+      maxActive: readNumber('AGENT_KNOWLEDGE_MAX_ACTIVE', 40),
+      keepRuns: readNumber('AGENT_KNOWLEDGE_KEEP_RUNS', 20),
+      reflectMaxTokens: readNumber('AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS', 2000),
+    },
   };
 }
 

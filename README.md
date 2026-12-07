@@ -78,7 +78,7 @@ npm run ui
 | `npm run ping` | 自检模型 key / baseUrl / model |
 | `npm run typecheck` | TypeScript 类型检查（`tsc --noEmit`） |
 
-CLI 额外参数：`--max-steps=N`、`--once`、`--dry-run`、`--ping`、`--help`。
+CLI 额外参数：`--max-steps=N`、`--once`、`--dry-run`、`--ping`、`--reflect <runId>`、`--knowledge-consolidate [角色]`、`--knowledge-stats`、`--help`。
 
 > `--dry-run` 只包含基础状态与选项，不含卡牌/遗物/状态/药水的本地化文本（那些在真实决策前才按需拉取）。
 
@@ -112,6 +112,38 @@ CLI 额外参数：`--max-steps=N`、`--once`、`--dry-run`、`--ping`、`--help
 - 需要从其他目录读取模板时设置 `AGENT_GUIDE_DIR`。
 
 `goal.md` 属于运行时用户数据，不纳入版本控制；首次使用可为空。
+
+## 跨局知识演化
+
+默认关闭（`AGENT_KNOWLEDGE=off`）。开启后 agent 每局结束时由模型复盘，把这局观察到的事实与教训沉淀成带证据的经验条目；下一局按当前局面选择性注入少量经验，并在后续对局中被确认、推翻、合并或淘汰。
+
+四层结构：
+
+| 层 | 说明 |
+|---|---|
+| 事实层 | 本局事件边发生边写入 `knowledge/events/<runId>.jsonl`，局末汇总到 `knowledge/runs/<runId>.json`，不调用模型 |
+| 复盘层 | 局末或中止时调用一次模型，产出 ≤8 条经验，默认 `pending`，不参与注入 |
+| 检索层 | 按角色、模式、阶段、标签打分，受 `TOP_N` 与字符预算限制；纯函数，决策路径零额外模型调用 |
+| 治理层 | 人工批准/拒绝/编辑/删除，确认与推翻调整置信度，低置信自动归档，支持手动合并 |
+
+模式：
+
+- `off`：完全关闭，不写盘。
+- `write`：只记录事实、局末复盘，不注入。
+- `read`：只注入已有 active 经验，不复盘。
+- `full`：注入 + 复盘。
+
+常用命令：
+
+```powershell
+node src/index.ts --knowledge-stats              # 按角色与模式汇总胜率、平均层数
+node src/index.ts --reflect <runId>              # 对指定对局重跑复盘（需要模型）
+node src/index.ts --knowledge-consolidate IRONCLAD  # 手动合并某角色的经验（需要模型）
+```
+
+控制台「跨局经验 · 知识库」面板可以查看待批准条目并批准/拒绝/编辑/删除；批准后 agent 下一次决策即生效（每轮现读）。`knowledge/` 已被 `.gitignore` 忽略。
+
+注入的经验只放在 user 段，段首明确"不是当前事实"；经验与当前快照、卡牌遗物描述冲突时以当前为准。agent 不会自动改写提示词、`guides/` 或 `goal.md`。
 
 ## 目录结构
 

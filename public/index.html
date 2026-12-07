@@ -64,6 +64,19 @@
   .guideBar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
   .guideBar button{padding:3px 10px;font-size:12px}
   .hint{color:var(--dim);font-size:12px}
+  #knowledge{background:var(--panel);border-bottom:1px solid var(--line);padding:0 16px}
+  #knowledge details{padding:8px 0}
+  #knowledge summary{cursor:pointer;font-size:13px;color:var(--dim);user-select:none}
+  #knowledge summary:hover{color:var(--text)}
+  #kbBar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+  #kbBar select{background:#0f1115;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:3px 8px;font-size:12px;font-family:inherit}
+  #kbList{max-height:220px;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px}
+  .kbItem{display:flex;gap:6px;align-items:flex-start;padding:5px 0;border-bottom:1px solid #1f2530}
+  .kbItem:last-child{border-bottom:none}
+  .kbMain{flex:1;min-width:0}
+  .kbClaim{color:var(--text)}
+  .kbMeta{color:var(--dim);font-size:11px;margin-top:2px;word-break:break-word}
+  .kbItem button{padding:1px 8px;font-size:11px;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -88,6 +101,23 @@
       <span class="hint">运行中修改会在下一次决策生效</span>
       <button id="goalSave" class="primary">保存</button>
     </div>
+  </details>
+</section>
+<section id="knowledge">
+  <details>
+    <summary>跨局经验 · 知识库<span id="kbState" class="hint"></span></summary>
+    <div id="kbBar">
+      <select id="kbStatus">
+        <option value="pending">待批准</option>
+        <option value="active">已生效</option>
+        <option value="rejected">已拒绝</option>
+        <option value="">全部</option>
+      </select>
+      <button id="kbRefresh" type="button">刷新</button>
+      <button id="kbConsolidate" type="button">合并经验</button>
+      <span id="kbCount" class="hint"></span>
+    </div>
+    <div id="kbList"></div>
   </details>
 </section>
 <main>
@@ -323,8 +353,136 @@
     }
   }
 
+  // ---- 跨局经验 · 知识库 ----
+  const kbStatus = document.getElementById('kbStatus');
+  const kbRefresh = document.getElementById('kbRefresh');
+  const kbConsolidate = document.getElementById('kbConsolidate');
+  const kbList = document.getElementById('kbList');
+  const kbState = document.getElementById('kbState');
+  const kbCount = document.getElementById('kbCount');
+
+  async function loadKnowledge() {
+    try {
+      const query = kbStatus.value ? '?status=' + encodeURIComponent(kbStatus.value) : '';
+      const d = await (await fetch('/api/knowledge/lessons' + query, { cache: 'no-store' })).json();
+      renderKnowledge(d.lessons || []);
+    } catch {
+      kbState.textContent = '（读取失败）';
+    }
+  }
+
+  function renderKnowledge(list) {
+    kbList.innerHTML = '';
+    kbCount.textContent = list.length + ' 条';
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.textContent = '暂无经验（AGENT_KNOWLEDGE=off 时不会写入）';
+      kbList.appendChild(empty);
+      return;
+    }
+    for (const item of list) {
+      const row = document.createElement('div');
+      row.className = 'kbItem';
+      const main = document.createElement('div');
+      main.className = 'kbMain';
+      const claim = document.createElement('div');
+      claim.className = 'kbClaim';
+      claim.textContent = '[' + item.kind + '|' + ((item.scope && item.scope.phase) || '?') + '] ' + item.claim;
+      const meta = document.createElement('div');
+      meta.className = 'kbMeta';
+      meta.textContent = item.id + ' · ' + item.status + ' · 置信 ' + Number(item.confidence).toFixed(1) +
+        ' · ' + item.character + '/' + (item.netMode || '?') + '｜依据：' + item.evidence;
+      main.appendChild(claim);
+      main.appendChild(meta);
+      row.appendChild(main);
+
+      const edit = document.createElement('button');
+      edit.textContent = '编辑';
+      edit.addEventListener('click', () => editKnowledge(item));
+      row.appendChild(edit);
+
+      if (item.status !== 'active') {
+        const ok = document.createElement('button');
+        ok.textContent = '批准';
+        ok.addEventListener('click', () => kbAction('approve', item.id));
+        row.appendChild(ok);
+      }
+      if (item.status !== 'rejected') {
+        const no = document.createElement('button');
+        no.textContent = '拒绝';
+        no.addEventListener('click', () => kbAction('reject', item.id));
+        row.appendChild(no);
+      }
+      const del = document.createElement('button');
+      del.textContent = '删除';
+      del.addEventListener('click', () => {
+        if (window.confirm('删除经验 ' + item.id + '？')) kbAction('delete', item.id);
+      });
+      row.appendChild(del);
+      kbList.appendChild(row);
+    }
+  }
+
+  async function kbAction(action, id) {
+    try {
+      const r = await fetch('/api/knowledge/lesson/' + action, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || '操作失败');
+      loadKnowledge();
+    } catch (error) {
+      alert(error.message || '操作失败');
+    }
+  }
+
+  async function editKnowledge(item) {
+    const claim = window.prompt('修改结论（≤60 字）', item.claim);
+    if (claim === null) return;
+    const detail = window.prompt('补充说明（≤200 字，可留空）', item.detail || '');
+    if (detail === null) return;
+    try {
+      const r = await fetch('/api/knowledge/lesson', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: item.id, claim, detail }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || '保存失败');
+      loadKnowledge();
+    } catch (error) {
+      alert(error.message || '保存失败');
+    }
+  }
+
+  kbRefresh.addEventListener('click', loadKnowledge);
+  kbStatus.addEventListener('change', loadKnowledge);
+  kbConsolidate.addEventListener('click', async () => {
+    if (!window.confirm('合并会调用一次模型，把同角色经验压缩成更通用的条目，是否继续？')) return;
+    kbConsolidate.disabled = true;
+    kbState.textContent = '（合并中…）';
+    try {
+      const r = await fetch('/api/knowledge/consolidate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || '合并失败');
+      kbState.textContent = '（合并完成：新增 ' + d.created + '，归档 ' + d.archived + '）';
+      loadKnowledge();
+    } catch (error) {
+      kbState.textContent = '（' + (error.message || '合并失败') + '）';
+    }
+    kbConsolidate.disabled = false;
+  });
+
   loadGoal();
   loadGuides();
+  loadKnowledge();
   tick();
   setInterval(tick, 700);
   tickThinking();

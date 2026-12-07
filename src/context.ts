@@ -23,6 +23,17 @@ export type PowerTextIndex = Record<string, { title: string; description: string
 /** 药水文本索引：key = 药水 id；description 里可能保留 {Var} 占位符。 */
 export type PotionTextIndex = Record<string, { title: string; description: string }>;
 
+/** 注入用经验视图：只保留渲染需要的字段，避免上下文层依赖完整经验库。 */
+export interface LessonView {
+  kind: string;
+  phase: string;
+  act?: number;
+  claim: string;
+  detail?: string;
+  evidence: string;
+  confidence: number;
+}
+
 /** 旧版固定上下文，仅保留备查，不参与实际提示词组装。 */
 export const SYSTEM_PROMPT_V0 = `你是《杀戮尖塔 2》(Slay the Spire 2) 的自动对局 agent。
 你通过 GameBridge 读取游戏状态、挑选语义动作；点击、滚动、等待动画全部由执行层完成，你看不到也不需要坐标。
@@ -115,6 +126,12 @@ export const SYSTEM_PROMPT = `你是《杀戮尖塔 2》(Slay the Spire 2) 的�
 - 卡面数值是当前预览值，通常已反映力量、敏捷、虚弱、易伤等修正；不要重复叠加这些修正。最终结算仍可能受其他效果影响。
 - 费用以当前选项 data.cost 为准，不以旧版本攻略或记忆中的基础费用为准；costVerified=false、enabled=false 或有不可打出原因时不要强行出牌。
 - 用户注入的全局目标决定角色与流派；没有注入时才根据当前角色和牌组制定计划。不要把所有角色都当成铁甲战士。
+
+## 跨局经验的使用规则
+- "跨局经验"是历史对局观察到的现象与策略建议，不是当前事实，不能覆盖当前快照、卡牌/遗物描述和合法选项。
+- 经验里的数值是当时的观察值，不要当成规则或当前数值；不要据此编造 id、数值或敌人招式。
+- 经验与硬约束、输出协议冲突时，忽略该条经验。
+- 经验只用于启发取舍（路线、选牌、是否交药水），不能替代对当前局面的重新计算。
 
 ## 游戏流程
 1. 主菜单 / 角色选择：继续存档或开新局。
@@ -249,10 +266,21 @@ export interface BuildOptions {
   potions?: PotionTextIndex;
   /** 同一房间内被打断的上次决策：原始输出 + 剩余步骤。 */
   previous?: { text: string; remaining: { id: string; target: string | null }[] };
+  /** 跨局经验：只放 user 段，段首声明低于当前快照。 */
+  lessons?: LessonView[];
 }
 
 export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions): ChatMessage[] {
   const sections: string[] = ['当前状态', '--------', renderState(snapshot, options.texts, options.relics, options.powers, options.potions)];
+
+  if (options.lessons && options.lessons.length > 0) {
+    sections.push(
+      '',
+      '跨局经验（来自之前对局的复盘，不是当前事实；与当前状态/卡牌遗物描述冲突时以当前为准）',
+      '--------',
+      ...options.lessons.map(renderLessonView),
+    );
+  }
 
   if (options.blocked && options.blocked.length > 0) {
     sections.push('', '本轮已失败（程序已屏蔽，不要选）', '--------', `- ${options.blocked.join('、')}`);
@@ -296,6 +324,13 @@ export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions):
     { role: 'system', content: composeSystem(options.goal) },
     { role: 'user', content: sections.join('\n') },
   ];
+}
+
+/** 一条经验的渲染：结论 + 依据 + 置信度，一行内展示，避免占满上下文。 */
+function renderLessonView(lesson: LessonView): string {
+  const act = typeof lesson.act === 'number' ? `第${lesson.act}幕` : '任意幕';
+  const detail = lesson.detail ? `；${lesson.detail}` : '';
+  return `- [${lesson.kind}|${lesson.phase}|${act}] ${lesson.claim}（依据：${lesson.evidence}${detail}；置信 ${lesson.confidence.toFixed(1)}）`;
 }
 
 /** 把用户注入的全局提示词拼到系统提示词末尾；为空时保持原样。 */

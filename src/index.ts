@@ -5,6 +5,10 @@ import { isPaused } from './control.ts';
 import { buildMessages } from './context.ts';
 import { readGoal } from './goal.ts';
 import { LLM } from './llm.ts';
+import { computeStats, consolidateLessons, reflectOnRun } from './reflect.ts';
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { RunSummary } from './runlog.ts';
 import { log, short } from './util.ts';
 
 interface CliOptions {
@@ -13,11 +17,29 @@ interface CliOptions {
   ping: boolean;
   help: boolean;
   maxSteps: number | null;
+  /** --reflect <runId>：对指定对局重跑复盘。 */
+  reflectRun: string | null;
+  /** --knowledge-consolidate [character]：手动合并经验。 */
+  consolidate: string | null;
+  consolidateSet: boolean;
+  /** --knowledge-stats：按角色与模式汇总胜率。 */
+  stats: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
-  const options: CliOptions = { once: false, dryRun: false, ping: false, help: false, maxSteps: null };
-  for (const arg of argv) {
+  const options: CliOptions = {
+    once: false,
+    dryRun: false,
+    ping: false,
+    help: false,
+    maxSteps: null,
+    reflectRun: null,
+    consolidate: null,
+    consolidateSet: false,
+    stats: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === '--once') options.once = true;
     else if (arg === '--dry-run' || arg === '--dry') options.dryRun = true;
     else if (arg === '--ping') options.ping = true;
@@ -25,7 +47,14 @@ function parseArgs(argv: string[]): CliOptions {
     else if (arg.startsWith('--max-steps=')) {
       const value = Number(arg.slice('--max-steps='.length));
       if (Number.isFinite(value) && value > 0) options.maxSteps = Math.floor(value);
-    } else {
+    } else if (arg === '--reflect' || arg.startsWith('--reflect=')) {
+      options.reflectRun = arg.includes('=') ? arg.slice('--reflect='.length) : (argv[++i] ?? '');
+    } else if (arg === '--knowledge-consolidate' || arg.startsWith('--knowledge-consolidate=')) {
+      options.consolidateSet = true;
+      if (arg.includes('=')) options.consolidate = arg.slice('--knowledge-consolidate='.length);
+      else if (argv[i + 1] && !argv[i + 1].startsWith('--')) options.consolidate = argv[++i];
+    } else if (arg === '--knowledge-stats') options.stats = true;
+    else {
       console.warn(`忽略未知参数: ${arg}`);
     }
   }
@@ -53,6 +82,15 @@ function printHelp(): void {
   AGENT_THINKING      思考开关 disabled（默认，快）/ enabled / default（不发送参数）
   AGENT_REASONING_EFFORT  思考强度（如 low/medium/high；留空不发送，按网关支持填）
   AGENT_ALLOW_DESTRUCTIVE  默认 false；为 true 时允许 menu:abandon / quit:main_menu
+  AGENT_KNOWLEDGE     跨局知识演化 off（默认）/ read（只注入）/ write（只复盘）/ full
+  AGENT_KNOWLEDGE_DIR 知识库目录，默认仓库内 knowledge/
+  AGENT_KNOWLEDGE_MAX_CHARS / TOP_N / MIN_CONFIDENCE / AUTO_APPROVE / MAX_ACTIVE / KEEP_RUNS
+  AGENT_KNOWLEDGE_REFLECT_MAX_TOKENS  复盘调用输出上限，默认 2000
+
+知识相关命令:
+  --reflect <runId>              对指定对局重跑复盘（需要模型 key）
+  --knowledge-consolidate [角色] 手动合并经验（需要模型 key）
+  --knowledge-stats              按角色与模式汇总胜率、平均层数
 
 前置条件:
   1. 游戏《杀戮尖塔 2》已在前台运行
@@ -69,6 +107,25 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig();
+
+  if (args.stats) {
+    const rows = computeStats(config.knowledge.dir);
+    if (rows.length === 0) {
+      console.log('还没有对局记录（knowledge/runs 为空）');
+      return;
+    }
+    for (const row of rows) {
+      const modes = Object.entries(row.byMode)
+        .map(([mode, v]) => `${mode}:${v.win}/${v.total}`)
+        .join(' ');
+      console.log(
+        `${row.character}: ${row.total} 局 ${row.win} 胜 / ${row.lose} 负 / ${row.abort} 中止，` +
+          `平均第 ${row.avgFloor} 层 | 模式胜率 ${modes || '无'}`,
+      );
+    }
+    return;
+  }
+
   log(`GameBridge: ${config.bridgeUrl}`);
   log(`DeepSeek: ${config.baseUrl} | 模型 ${config.model} | 密钥 ${maskKey(config.apiKey)}`);
 
@@ -81,6 +138,34 @@ async function main(): Promise<void> {
   if (args.ping) {
     const reply = await llm.ping();
     log(`连通性正常：${reply.replace(/\s+/g, ' ').slice(0, 120)}`);
+    return;
+  }
+
+  if (args.reflectRun) {
+    if (!config.apiKey) {
+      console.error('缺少 DEEPSEEK_API_KEY：复盘需要模型。');
+      process.exitCode = 2;
+      return;
+    }
+    const file = join(config.knowledge.dir, 'runs', `${args.reflectRun}.json`);
+    if (!existsSync(file)) {
+      console.error(`找不到对局记录：${file}`);
+      process.exitCode = 2;
+      return;
+    }
+    const summary = JSON.parse(readFileSync(file, 'utf8')) as RunSummary;
+    await reflectOnRun(llm, summary, config.knowledge);
+    return;
+  }
+
+  if (args.consolidateSet) {
+    if (!config.apiKey) {
+      console.error('缺少 DEEPSEEK_API_KEY：合并经验需要模型。');
+      process.exitCode = 2;
+      return;
+    }
+    const result = await consolidateLessons(llm, config.knowledge, args.consolidate ?? undefined);
+    console.log(`合并完成：新增 ${result.created} 条，归档 ${result.archived} 条`);
     return;
   }
 
@@ -114,6 +199,7 @@ async function main(): Promise<void> {
     allowDestructive: config.allowDestructive,
     goal: readGoal,
     paused: isPaused,
+    knowledge: config.knowledge,
   });
 
   process.on('SIGINT', () => {

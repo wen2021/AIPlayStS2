@@ -5,6 +5,10 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_GOAL_CHARS, listGoalGuides, loadGoalGuide, readGoal, writeGoal } from './goal.ts';
 import { isPaused, setPaused } from './control.ts';
+import { loadConfig } from './config.ts';
+import { readLessons, rewriteLessons } from './knowledge.ts';
+import { LLM } from './llm.ts';
+import { consolidateLessons } from './reflect.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOST = '127.0.0.1';
@@ -301,6 +305,154 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const raw = Number(url.searchParams.get('index') ?? total - 1);
     const index = Math.min(Math.max(Number.isFinite(raw) ? raw : total - 1, 0), total - 1);
     sendJson(res, 200, { total, index, context: rows[index] });
+    return;
+  }
+
+  if (path === '/api/knowledge/lessons') {
+    const dir = loadConfig().knowledge.dir;
+    const character = url.searchParams.get('character');
+    const status = url.searchParams.get('status');
+    const lessons = readLessons(dir).filter(
+      (l) => (!character || l.character === character) && (!status || l.status === status),
+    );
+    sendJson(res, 200, { ok: true, dir, lessons });
+    return;
+  }
+
+  if (path === '/api/knowledge/lesson/approve' || path === '/api/knowledge/lesson/reject' || path === '/api/knowledge/lesson/delete') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: '只支持 POST' });
+      return;
+    }
+    const body = await readBody(req);
+    let id = '';
+    try {
+      const parsed = body ? (JSON.parse(body) as { id?: unknown }) : {};
+      id = typeof parsed.id === 'string' ? parsed.id : '';
+    } catch {
+      /* 交给下面的空 id 分支 */
+    }
+    if (!id) {
+      sendJson(res, 400, { ok: false, error: '缺少 id' });
+      return;
+    }
+    const dir = loadConfig().knowledge.dir;
+    const all = readLessons(dir);
+    const target = all.find((l) => l.id === id);
+    if (!target) {
+      sendJson(res, 404, { ok: false, error: '经验不存在' });
+      return;
+    }
+    const action = path.endsWith('/approve') ? 'approve' : path.endsWith('/reject') ? 'reject' : 'delete';
+    if (action === 'approve') target.status = 'active';
+    else if (action === 'reject') target.status = 'rejected';
+    const next = action === 'delete' ? all.filter((l) => l.id !== id) : all;
+    rewriteLessons(dir, next);
+    pushLine(`[ui] 知识库 ${action} ${id}（${target.claim}）`);
+    sendJson(res, 200, { ok: true, id, status: action === 'delete' ? 'deleted' : target.status });
+    return;
+  }
+
+  if (path === '/api/knowledge/lesson' && req.method === 'POST') {
+    const body = await readBody(req);
+    let id = '';
+    let claim: string | undefined;
+    let detail: string | undefined;
+    try {
+      const parsed = body ? (JSON.parse(body) as { id?: unknown; claim?: unknown; detail?: unknown }) : {};
+      id = typeof parsed.id === 'string' ? parsed.id : '';
+      claim = typeof parsed.claim === 'string' ? parsed.claim.slice(0, 60) : undefined;
+      detail = typeof parsed.detail === 'string' ? parsed.detail.slice(0, 200) : undefined;
+    } catch {
+      /* 交给下面的空 id 分支 */
+    }
+    if (!id) {
+      sendJson(res, 400, { ok: false, error: '缺少 id' });
+      return;
+    }
+    const dir = loadConfig().knowledge.dir;
+    const all = readLessons(dir);
+    const target = all.find((l) => l.id === id);
+    if (!target) {
+      sendJson(res, 404, { ok: false, error: '经验不存在' });
+      return;
+    }
+    if (claim !== undefined) target.claim = claim;
+    if (detail !== undefined) target.detail = detail;
+    rewriteLessons(dir, all);
+    pushLine(`[ui] 知识库编辑 ${id}`);
+    sendJson(res, 200, { ok: true, id });
+    return;
+  }
+
+  if (path === '/api/knowledge/runs') {
+    const dir = join(loadConfig().knowledge.dir, 'runs');
+    const runs: Record<string, unknown>[] = [];
+    try {
+      for (const name of readdirSync(dir)) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const summary = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, unknown>;
+          runs.push({
+            runId: summary.runId,
+            result: summary.result,
+            endReason: summary.endReason,
+            character: summary.character,
+            floorReached: summary.floorReached,
+            actReached: summary.actReached,
+            netMode: summary.netMode,
+            knowledgeMode: summary.knowledgeMode,
+            endedAt: summary.endedAt,
+          });
+        } catch {
+          /* 跳过坏文件 */
+        }
+      }
+    } catch {
+      /* 目录不存在 */
+    }
+    runs.sort((a, b) => String(b.endedAt ?? '').localeCompare(String(a.endedAt ?? '')));
+    sendJson(res, 200, { ok: true, runs });
+    return;
+  }
+
+  if (path === '/api/knowledge/run') {
+    const id = url.searchParams.get('id') ?? '';
+    if (!/^[\w.-]+$/.test(id)) {
+      sendJson(res, 400, { ok: false, error: '非法 id' });
+      return;
+    }
+    const file = join(loadConfig().knowledge.dir, 'runs', `${id}.json`);
+    try {
+      sendJson(res, 200, { ok: true, run: JSON.parse(readFileSync(file, 'utf8')) });
+    } catch {
+      sendJson(res, 404, { ok: false, error: '对局记录不存在' });
+    }
+    return;
+  }
+
+  if (path === '/api/knowledge/consolidate' && req.method === 'POST') {
+    const body = await readBody(req);
+    let character: string | undefined;
+    try {
+      const parsed = body ? (JSON.parse(body) as { character?: unknown }) : {};
+      character = typeof parsed.character === 'string' && parsed.character ? parsed.character : undefined;
+    } catch {
+      /* 忽略 */
+    }
+    const config = loadConfig();
+    if (!config.apiKey) {
+      sendJson(res, 400, { ok: false, error: '缺少 DEEPSEEK_API_KEY' });
+      return;
+    }
+    pushLine(`[ui] 开始合并经验${character ? `（${character}）` : ''}`);
+    try {
+      const result = await consolidateLessons(new LLM(config), config.knowledge, character);
+      pushLine(`[ui] 合并完成：新增 ${result.created} 条，归档 ${result.archived} 条`);
+      sendJson(res, 200, { ok: true, ...result });
+    } catch (error) {
+      sendJson(res, 500, { ok: false, error: (error as Error).message });
+    }
     return;
   }
 
