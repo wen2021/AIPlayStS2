@@ -16,6 +16,8 @@ interface ChatOptions {
   /** 是否要求模型返回 JSON 对象（决策用 true，ping 用 false）。 */
   json?: boolean;
   maxTokens?: number;
+  /** 截断后逐级加倍的硬上限，默认 8000；复盘等长思考任务可放宽。 */
+  maxTokenCap?: number;
 }
 
 interface ChatResult {
@@ -42,16 +44,18 @@ export class LLM {
     }
 
     let maxTokens = options.maxTokens ?? this.config.maxTokens;
-    // 思考型模型可能把全部额度用在 reasoning_content 上：content 为空且被截断时加倍重试一次。
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    const cap = options.maxTokenCap ?? 8000;
+    // 思考型模型可能把全部额度用在 reasoning_content 上：content 为空且被截断时逐级加倍重试。
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       const result = await this.request(messages, options, maxTokens);
       if (result.content) return result.content;
-      if (!result.truncated || attempt === 1) {
+      const next = Math.min(maxTokens * 2, cap);
+      if (!result.truncated || next === maxTokens || attempt === 2) {
         throw new Error(
           `模型返回缺少 content（思考型模型可能把额度用在 reasoning_content 上，可调大 AGENT_MAX_TOKENS）: ${result.raw.slice(0, 200)}`,
         );
       }
-      maxTokens = Math.min(maxTokens * 2, 8000);
+      maxTokens = next;
     }
     throw new Error('模型调用失败');
   }

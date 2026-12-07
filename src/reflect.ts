@@ -28,6 +28,7 @@ export const REFLECT_SYSTEM_PROMPT = `你是《杀戮尖塔 2》自动对局 age
 - 禁止"永远/必定/一定"这类绝对化断言；策略类必须写清触发条件（血量、能量、敌人意图、阶段）。
 - mechanic 只描述观察到的现象；strategy 只写可复用的取舍规则。
 - 最多 8 条新经验；没有可靠结论就返回空数组。confidence 不超过 0.9。
+- 事实有歧义或缺失时直接跳过该条，不要反复推理其含义，也不要据此补全。
 
 ## 输出格式
 {"lessons":[{"character":"IRONCLAD","kind":"mechanic|strategy|route|deck|anomaly","scope":{"phase":"combat|map|shop|reward|event|rest|any","act":1,"tags":["enemy:...","card:..."]},"claim":"一句话结论（≤60字）","detail":"补充说明（≤200字，可空）","evidence":"第X幕第Y层：观察到的现象（≤120字）","confidence":0.6}],"verdicts":[{"id":"L-20261201-003","verdict":"confirm|contradict|irrelevant","note":"依据"}]}
@@ -158,7 +159,7 @@ export async function reflectOnRun(
 
   let raw = '';
   try {
-    raw = await llm.chat(messages, { json: true, maxTokens: cfg.reflectMaxTokens });
+    raw = await llm.chat(messages, { json: true, maxTokens: cfg.reflectMaxTokens, maxTokenCap: 16000 });
   } catch (error) {
     log(`复盘失败（不影响对局结束）：${short((error as Error).message)}`);
     return;
@@ -232,15 +233,15 @@ function saveRaw(dir: string, runId: string, raw: string): void {
 export function renderFacts(summary: RunSummary): string {
   const decisions = summary.keyDecisions.slice(-20).map((d) => `- 层${d.floor ?? '?'} ${d.kind}: ${d.label}${d.reason ? `（${d.reason}）` : ''}`);
   const failures = summary.failures.slice(-10).map((f) => `- 层${f.floor ?? '?'} ${f.id} → ${f.status}${f.reason ? `（${f.reason}）` : ''}`);
-  const hp = summary.hpTimeline.slice(-12).map((h) => `层${h.floor ?? '?'}:${h.hp}`);
+  const hp = summary.hpTimeline.slice(-12).map((h) => `第${h.act ?? '?'}幕层${h.floor ?? '?'}:${h.hp}`);
   return [
     `结果: ${summary.result}（${summary.endReason}）`,
     `角色: ${summary.character ?? '?'} | 模式: ${summary.netMode ?? '?'} | 种子: ${summary.seed ?? '?'}`,
-    `到达: 第 ${summary.actReached} 幕 第 ${summary.floorReached} 层 | 最终 HP ${summary.finalHp ?? '?'}/${summary.maxHp ?? '?'}`,
+    `到达: 第 ${summary.actReached} 幕 第 ${summary.floorReached} 层（层数为幕内层） | 最终 HP ${summary.finalHp ?? '?'}/${summary.maxHp ?? '?'}`,
     `牌组(${summary.deck.length}): ${summary.deck.map((c) => c.id + (c.upgraded ? '+' : '')).join('、') || '无'}`,
     `遗物: ${summary.relics.join('、') || '无'}`,
     `药水: ${summary.potions.join('、') || '无'}`,
-    `HP 轨迹: ${hp.join(' ') || '无'}`,
+    `HP 轨迹（幕内层）: ${hp.join(' ') || '无'}`,
     `关键决定:\n${decisions.join('\n') || '无'}`,
     `失败动作:\n${failures.join('\n') || '无'}`,
     `异常:\n${summary.anomalies.slice(-5).map((a) => `- ${a}`).join('\n') || '无'}`,
@@ -284,7 +285,7 @@ export async function consolidateLessons(
         { role: 'system', content: REFLECT_SYSTEM_PROMPT },
         { role: 'user', content: prompt },
       ],
-      { json: true, maxTokens: cfg.reflectMaxTokens },
+      { json: true, maxTokens: cfg.reflectMaxTokens, maxTokenCap: 16000 },
     );
   } catch (error) {
     log(`合并失败：${short((error as Error).message)}`);

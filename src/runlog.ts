@@ -44,7 +44,7 @@ export interface RunSummary {
   deck: { id: string; upgraded?: boolean }[];
   relics: string[];
   potions: string[];
-  hpTimeline: { floor: number | null; hp: number }[];
+  hpTimeline: { floor: number | null; hp: number; act?: number }[];
   keyDecisions: KeyDecision[];
   failures: FailureRecord[];
   anomalies: string[];
@@ -199,7 +199,11 @@ export class RunLog {
             summary.floorReached = Math.max(summary.floorReached, e.floor);
             if (e.floor !== lastFloor && typeof e.hp === 'number') {
               lastFloor = e.floor;
-              summary.hpTimeline.push({ floor: e.floor, hp: e.hp });
+              summary.hpTimeline.push({
+                floor: e.floor,
+                hp: e.hp,
+                act: typeof e.actIndex === 'number' ? e.actIndex : undefined,
+              });
             }
           }
           if (typeof e.hp === 'number') summary.finalHp = e.hp;
