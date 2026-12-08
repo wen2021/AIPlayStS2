@@ -16,7 +16,8 @@ import {
   type KnowledgeConfig,
   type Lesson,
 } from '../src/knowledge.ts';
-import { clusterFailures, reflectOnRun, validateReflect } from '../src/reflect.ts';
+import { clusterFailures, reflectOnRun, renderFacts, validateReflect } from '../src/reflect.ts';
+import { RunLog } from '../src/runlog.ts';
 import type { CardTextIndex } from '../src/context.ts';
 import type { RunSummary } from '../src/runlog.ts';
 import type { ObserveSnapshot } from '../src/types.ts';
@@ -231,6 +232,7 @@ test('复盘落盘不丢新条目：append 后 verdict 重写必须含 created',
       { floor: 1, id: 'play:1', status: 'failed' },
       { floor: 2, id: 'play:2', status: 'failed' },
     ],
+    eventChoices: [],
     anomalies: [],
     knowledgeMode: 'full',
     injectedLessonIds: [],
@@ -267,8 +269,57 @@ test('复盘落盘不丢新条目：append 后 verdict 重写必须含 created',
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('clusterFailures 同 id 只留最后一次', () => {
-  const clustered = clusterFailures([
+test('renderFacts 输出事件选择及其结果', () => {
+  const summary: RunSummary = {
+    runId: 'run-ev',
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    partialStart: false,
+    character: 'IRONCLAD',
+    seed: 'S',
+    netMode: 'singleplayer',
+    result: 'abort',
+    endReason: 'stopped',
+    actReached: 1,
+    floorReached: 9,
+    finalHp: 50,
+    maxHp: 80,
+    deck: [],
+    relics: [],
+    potions: [],
+    hpTimeline: [],
+    keyDecisions: [],
+    failures: [],
+    eventChoices: [
+      { floor: 3, option: '接受诅咒', result: '金币 0→100，之后进入 map' },
+      { floor: 5, option: '离开' },
+    ],
+    anomalies: [],
+    knowledgeMode: 'full',
+    injectedLessonIds: [],
+  };
+  const text = renderFacts(summary);
+  assert.match(text, /事件选择/);
+  assert.match(text, /层3 选择「接受诅咒」 → 金币 0→100，之后进入 map/);
+  assert.match(text, /层5 选择「离开」 → 结果未读到/);
+});
+
+test('RunLog 从事件重建事件选择并回填结果', () => {
+  const dir = join(tmpdir(), 'runlog-event-test-' + Date.now());
+  const runlog = new RunLog(dir, 3, 'full');
+  runlog.start({ character: 'IRONCLAD', seed: 'SEED', netMode: 'singleplayer', partialStart: false });
+  runlog.event({ t: 'event_choice', index: 0, floor: 4, optionId: 'event:0', option: '接受诅咒', status: 'applied', phase: 'event_choice' });
+  runlog.event({ t: 'event_choice', index: 1, floor: 6, optionId: 'event:1', option: '离开', status: 'applied', phase: 'event_choice' });
+  runlog.event({ t: 'event_result', index: 0, result: '金币 0→100，之后进入 map', phase: 'map' });
+  const facts = runlog.facts();
+  assert.equal(facts?.eventChoices.length, 2);
+  assert.equal(facts?.eventChoices[0].option, '接受诅咒');
+  assert.equal(facts?.eventChoices[0].result, '金币 0→100，之后进入 map');
+  assert.equal(facts?.eventChoices[1].result, undefined);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('clusterFailures 同 id 只留最后一次', () => {  const clustered = clusterFailures([
     { floor: 1, id: 'play:1', status: 'failed', reason: 'a' },
     { floor: 1, id: 'play:1', status: 'failed', reason: 'b' },
     { floor: 2, id: 'play:2', status: 'failed' },

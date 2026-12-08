@@ -27,6 +27,13 @@ export interface FailureRecord {
   reason?: string;
 }
 
+/** 事件房间的一次选择及其结果（结果在下一轮快照读到后补齐）。 */
+export interface EventChoiceRecord {
+  floor: number | null;
+  option: string;
+  result?: string;
+}
+
 export interface RunSummary {
   runId: string;
   startedAt: string;
@@ -47,6 +54,7 @@ export interface RunSummary {
   hpTimeline: { floor: number | null; hp: number; act?: number }[];
   keyDecisions: KeyDecision[];
   failures: FailureRecord[];
+  eventChoices: EventChoiceRecord[];
   anomalies: string[];
   knowledgeMode: string;
   injectedLessonIds: string[];
@@ -156,6 +164,7 @@ export class RunLog {
       hpTimeline: [],
       keyDecisions: [],
       failures: [],
+      eventChoices: [],
       anomalies: [],
       knowledgeMode: this.knowledgeMode,
       injectedLessonIds: [],
@@ -232,6 +241,20 @@ export class RunLog {
               reason: typeof e.reason === 'string' ? e.reason : undefined,
             });
           }
+          break;
+        }
+        case 'event_choice': {
+          summary.eventChoices.push({
+            floor: typeof e.floor === 'number' ? e.floor : null,
+            option: String(e.option ?? ''),
+          });
+          break;
+        }
+        case 'event_result': {
+          // index 与 event_choice 的写入顺序一致：同一次解析里依次 push，可直接下标回填。
+          const index = typeof e.index === 'number' ? e.index : -1;
+          const record = index >= 0 ? summary.eventChoices[index] : undefined;
+          if (record && typeof e.result === 'string') record.result = e.result;
           break;
         }
         case 'anomaly': {

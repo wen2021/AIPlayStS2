@@ -243,6 +243,9 @@ export function renderFacts(summary: RunSummary): string {
   const decisions = summary.keyDecisions.slice(-20).map((d) => `- 层${d.floor ?? '?'} ${d.kind}: ${d.label}${d.reason ? `（${d.reason}）` : ''}`);
   const failures = clusterFailures(summary.failures.slice(-40)).slice(-10).map((f) => `- 层${f.floor ?? '?'} ${f.id} → ${f.status}${f.reason ? `（${f.reason}）` : ''}`);
   const hp = summary.hpTimeline.slice(-12).map((h) => `第${h.act ?? '?'}幕层${h.floor ?? '?'}:${h.hp}`);
+  const choices = (summary.eventChoices ?? [])
+    .slice(-15)
+    .map((c) => `- 层${c.floor ?? '?'} 选择「${c.option}」${c.result ? ` → ${c.result}` : ' → 结果未读到'}`);
   return [
     `结果: ${summary.result}（${summary.endReason}）`,
     `角色: ${summary.character ?? '?'} | 模式: ${summary.netMode ?? '?'} | 种子: ${summary.seed ?? '?'}`,
@@ -251,6 +254,7 @@ export function renderFacts(summary: RunSummary): string {
     `遗物: ${summary.relics.join('、') || '无'}`,
     `药水: ${summary.potions.join('、') || '无'}`,
     `HP 轨迹（幕内层）: ${hp.join(' ') || '无'}`,
+    `事件选择（选择的选项 → 选择后观察到的变化）:\n${choices.join('\n') || '无'}`,
     `关键决定:\n${decisions.join('\n') || '无'}`,
     `失败动作:\n${failures.join('\n') || '无'}`,
     `异常:\n${summary.anomalies.slice(-5).map((a) => `- ${a}`).join('\n') || '无'}`,

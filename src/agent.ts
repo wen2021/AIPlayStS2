@@ -92,6 +92,16 @@ export class Agent {
   /** 抽牌堆前瞻：战斗中每回合决策前读取一次（draw 前 3 张），帮助模型规划出牌顺序。 */
   private drawPreview: string | null = null;
   private drawPreviewTurn = -1;
+  /** 事件选择：序号用于回填结果，pending 队列在下一轮快照读到后补写 event_result。 */
+  private eventChoiceSeq = 0;
+  private pendingEventResults: {
+    index: number;
+    hp: number | null;
+    gold: number | null;
+    deckSize: number;
+    relics: number;
+    potions: number;
+  }[] = [];
 
   private readonly bridge: BridgeClient;
   private readonly llm: LLM;
@@ -173,6 +183,8 @@ export class Agent {
     this.lastSnapshot = snapshot;
     // 事实层：开新局 / 换幕 / 回主菜单（重启）都在这里判断并落盘。
     await this.trackRun(snapshot);
+    // 事件选择的结果要用"选择之后"的快照算，这里补写上一轮的 event_result。
+    this.flushEventResult(snapshot);
     // 相位/回合变化时清空失败屏蔽：新回合里同一张牌是新的机会。
     const phaseKey = `${snapshot.phase}|${snapshot.combat?.turn ?? ''}|${snapshot.run?.actFloor ?? ''}`;
     if (phaseKey !== this.blockedKey) {
@@ -884,10 +896,12 @@ export class Agent {
         this.consecutiveFailures = 0;
         this.failureCounts.delete(id);
         this.onApplied(id, snapshot);
+        this.recordEventChoice(id, snapshot, outcome);
         // 结束回合后到敌人行动之间还有一小段"仍可交互"的窗口，再问模型只会重复点结束回合。
         this.suppressEndturnAfterApplied(id);
       } else {
         this.consecutiveFailures += 1;
+        this.recordEventChoice(id, snapshot, outcome);
         // 同一动作失败两次就屏蔽到本回合/本屏结束：模型再想点也点不了，必须换一条路。
         if (outcome.status === 'failed') {
           if (id.startsWith('play:')) this.playFailuresThisTurn += 1;
@@ -984,8 +998,57 @@ export class Agent {
     if (this.memory.length > 40) this.memory = this.memory.slice(-40);
   }
 
-  /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */
-  private trackCombatHp(snapshot: ObserveSnapshot): void {
+  /** 记录事件房间的选项选择；结果在下一轮快照读到后由 flushEventResult 补写。 */
+  private recordEventChoice(id: string, snapshot: ObserveSnapshot, outcome: ActionOutcome): void {
+    if (!id.startsWith('event:')) return;
+    const option = [...(snapshot.options ?? []), ...(snapshot.also ?? [])].find((o) => o.id === id);
+    const raw = option?.data?.titleKey ?? option?.data?.textKey ?? option?.label ?? id;
+    const index = this.eventChoiceSeq++;
+    this.runlog.event({
+      t: 'event_choice',
+      index,
+      floor: snapshot.run?.actFloor ?? null,
+      optionId: id,
+      option: String(raw),
+      status: outcome.status,
+      phase: snapshot.phase,
+    });
+    if (!outcome.ok) return;
+    this.pendingEventResults.push({
+      index,
+      hp: snapshot.player?.hp ?? null,
+      gold: snapshot.player?.gold ?? null,
+      deckSize: snapshot.player?.deck?.length ?? 0,
+      relics: snapshot.player?.relics?.length ?? 0,
+      potions: snapshot.player?.potions?.length ?? 0,
+    });
+    // 队列只保留最近几条，防止一直没机会结算时无限增长。
+    if (this.pendingEventResults.length > 6) this.pendingEventResults.shift();
+  }
+
+  /** 用"选择之后"的快照补写事件结果；每轮只结算一条，避免连续多屏时结果错配。 */
+  private flushEventResult(snapshot: ObserveSnapshot): void {
+    const pending = this.pendingEventResults.shift();
+    if (!pending) return;
+    const parts: string[] = [];
+    const hp = snapshot.player?.hp;
+    if (typeof hp === 'number' && pending.hp !== null && hp !== pending.hp) parts.push(`HP ${pending.hp}→${hp}`);
+    const gold = snapshot.player?.gold;
+    if (typeof gold === 'number' && pending.gold !== null && gold !== pending.gold) {
+      parts.push(`金币 ${pending.gold}→${gold}`);
+    }
+    const deckSize = snapshot.player?.deck?.length ?? 0;
+    if (deckSize !== pending.deckSize) parts.push(`牌组 ${pending.deckSize}→${deckSize}`);
+    const relics = snapshot.player?.relics?.length ?? 0;
+    if (relics !== pending.relics) parts.push(`遗物 ${pending.relics}→${relics}`);
+    const potions = snapshot.player?.potions?.length ?? 0;
+    if (potions !== pending.potions) parts.push(`药水 ${pending.potions}→${potions}`);
+    const after = String(snapshot.phase ?? 'unknown');
+    const result = parts.length > 0 ? `${parts.join('，')}，之后进入 ${after}` : `数值无变化，之后进入 ${after}`;
+    this.runlog.event({ t: 'event_result', index: pending.index, result, phase: after });
+  }
+
+  /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */  private trackCombatHp(snapshot: ObserveSnapshot): void {
     const hp = snapshot.player?.hp;
     if (snapshot.phase === 'combat') {
       if (typeof hp === 'number') this.lastCombatHp = hp;
