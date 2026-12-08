@@ -128,7 +128,7 @@
   <pre id="thinkBody"></pre>
 </section>
 <footer>
-  <label>最大步数 <input id="maxSteps" type="number" value="400" min="1" step="50"></label>
+  <label>最大步数 <input id="maxSteps" type="number" min="1" step="50" placeholder="跟随 .env"></label>
   <label><input id="pause" type="checkbox"> 暂停滚动</label>
   <span class="spacer"></span>
   <span id="counter">0 行</span>
@@ -271,6 +271,11 @@
   function renderStatus(st) {
     running = !!st.running;
     paused = !!st.paused;
+    // 最大步数：优先用本地记住的值，否则用 .env 的 AGENT_MAX_STEPS。
+    if (!maxStepsTouched && typeof st.defaultMaxSteps === 'number') {
+      const saved = Number(localStorage.getItem('maxSteps'));
+      maxStepsEl.value = String(saved > 0 ? saved : st.defaultMaxSteps);
+    }
     dotEl.classList.toggle('on', running);
     if (running) {
       const sec = st.startedAt ? Math.floor((Date.now() - st.startedAt) / 1000) : 0;
@@ -281,6 +286,8 @@
     startBtn.disabled = running;
     stopBtn.disabled = !running;
     pauseBtn.disabled = !running;
+    // 运行中修改步数不会影响已启动的进程，禁用输入避免误解。
+    maxStepsEl.disabled = running;
     pauseBtn.textContent = paused ? '继续' : '暂停';
   }
 
@@ -299,8 +306,16 @@
     }
   }
 
+  const maxStepsEl = document.getElementById('maxSteps');
+  let maxStepsTouched = false;
+  maxStepsEl.addEventListener('input', () => {
+    maxStepsTouched = true;
+    const v = Number(maxStepsEl.value);
+    if (v > 0) localStorage.setItem('maxSteps', String(Math.floor(v)));
+  });
+
   startBtn.addEventListener('click', async () => {
-    const maxSteps = Number(document.getElementById('maxSteps').value) || 400;
+    const maxSteps = Number(maxStepsEl.value) || 0;
     startBtn.disabled = true;
     const r = await fetch('/api/start', {
       method: 'POST',

@@ -191,6 +191,7 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
       startedAt,
       lines: seq,
       logsDir: LOG_DIR,
+      defaultMaxSteps: loadConfig().maxSteps,
     });
     return;
   }
@@ -240,10 +241,11 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
 
   if (path === '/api/start' && req.method === 'POST') {
     const body = await readBody(req);
-    let maxSteps = 400;
+    // 未显式指定时以 .env 的 AGENT_MAX_STEPS 为准，避免页面默认值静默覆盖配置。
+    let maxSteps = loadConfig().maxSteps;
     try {
       const parsed = body ? (JSON.parse(body) as { maxSteps?: number }) : {};
-      if (typeof parsed.maxSteps === 'number' && parsed.maxSteps > 0) maxSteps = parsed.maxSteps;
+      if (typeof parsed.maxSteps === 'number' && parsed.maxSteps > 0) maxSteps = Math.floor(parsed.maxSteps);
     } catch {
       /* 用默认值 */
     }
