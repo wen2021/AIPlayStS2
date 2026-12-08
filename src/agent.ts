@@ -799,6 +799,10 @@ export class Agent {
     for (const potion of snapshot.player?.potions ?? []) ids.add(potion.id);
     for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
       if (typeof option.data?.potion === 'string' && option.data.potion) ids.add(option.data.potion);
+      // 商店货架上的药水：data.item + category=potion，同样要说明才能判断买不买。
+      if (option.id.startsWith('shop:') && option.data?.category === 'potion' && typeof option.data?.item === 'string') {
+        ids.add(option.data.item);
+      }
     }
 
     const missing = [...ids].filter((id) => !this.potionText.has(id));
@@ -1066,7 +1070,8 @@ export class Agent {
     this.runlog.event({ t: 'event_result', index: pending.index, result, phase: after });
   }
 
-  /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */  private trackCombatHp(snapshot: ObserveSnapshot): void {
+  /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */
+  private trackCombatHp(snapshot: ObserveSnapshot): void {
     const hp = snapshot.player?.hp;
     if (snapshot.phase === 'combat') {
       if (typeof hp === 'number') this.lastCombatHp = hp;
@@ -1089,8 +1094,15 @@ export class Agent {
   private async collectRelicTexts(
     snapshot: ObserveSnapshot,
   ): Promise<Record<string, { title: string; description: string }>> {
-    const ids = (snapshot.player?.relics ?? []).map((r) => r.id);
-    const missing = ids.filter((id) => !this.relicText.has(id));
+    const ids = new Set((snapshot.player?.relics ?? []).map((r) => r.id));
+    // 商店/事件货架上的遗物也要文本：否则模型只看到 FAKE_SNECKO_EYE 这类 id，无法判断价值。
+    for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+      if (!option.id.startsWith('shop:')) continue;
+      const item = typeof option.data?.item === 'string' ? option.data.item : '';
+      const category = typeof option.data?.category === 'string' ? option.data.category : '';
+      if (item && (category === 'relic' || category === '')) ids.add(item);
+    }
+    const missing = [...ids].filter((id) => !this.relicText.has(id));
     if (missing.length > 0) {
       try {
         const keys = missing.flatMap((id) => [`${id}.title`, `${id}.description`]);

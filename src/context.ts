@@ -421,17 +421,17 @@ export function renderState(
   lines.push('选项:');
   const mainOptions = (snapshot.options ?? []).filter((o) => o.enabled !== false);
   if (mainOptions.length === 0) lines.push('- （无可用选项）');
-  for (const option of mainOptions) lines.push(renderOption(option, texts, potions));
+  for (const option of mainOptions) lines.push(renderOption(option, texts, potions, relics));
 
   const disabled = (snapshot.options ?? []).filter((o) => o.enabled === false);
   if (disabled.length > 0) {
     lines.push('不可用选项（不要选择）:');
-    for (const option of disabled) lines.push(renderOption(option, texts, potions));
+    for (const option of disabled) lines.push(renderOption(option, texts, potions, relics));
   }
 
   if (snapshot.also && snapshot.also.length > 0) {
     lines.push('其他选项:');
-    for (const option of snapshot.also) lines.push(renderOption(option, texts, potions));
+    for (const option of snapshot.also) lines.push(renderOption(option, texts, potions, relics));
   }
 
   if (snapshot.targets && snapshot.targets.length > 0) {
@@ -486,15 +486,42 @@ function renderPlayer(
   return parts.join(' | ');
 }
 
-function renderOption(option: ObserveOption, texts?: CardTextIndex, potions?: PotionTextIndex): string {
+function renderOption(
+  option: ObserveOption,
+  texts?: CardTextIndex,
+  potions?: PotionTextIndex,
+  relics?: Record<string, { title: string; description: string }>,
+): string {
   const state = option.enabled === false ? '（不可用）' : '';
   const data = option.data ? ` ${compactData(option.data)}` : '';
-  const text = renderOptionText(option, texts, potions);
+  const text = renderOptionText(option, texts, potions, relics);
   return `- ${option.id} [${option.kind ?? '?'}] ${option.label ?? ''}${state}${data}${text}`;
 }
 
-/** 把牌面/药水文本挂到选项后面：手牌用 uid 查实例，其它屏用卡 id 查模板。 */
-function renderOptionText(option: ObserveOption, texts?: CardTextIndex, potions?: PotionTextIndex): string {
+/** 把牌面/药水/商店商品文本挂到选项后面：手牌用 uid 查实例，其它屏用 id 查模板。 */
+function renderOptionText(
+  option: ObserveOption,
+  texts?: CardTextIndex,
+  potions?: PotionTextIndex,
+  relics?: Record<string, { title: string; description: string }>,
+): string {
+  // 商店条目：按 category 从对应文本表取，查不到就不显示（不猜效果）。
+  if (option.id.startsWith('shop:')) {
+    const item = typeof option.data?.item === 'string' ? option.data.item : '';
+    if (item) {
+      const category = String(option.data?.category ?? '');
+      const entry =
+        category === 'potion'
+          ? potions?.[item]
+          : category === 'card' || category === 'colorless'
+            ? texts?.byId?.[item]
+            : relics?.[item];
+      if (entry && (entry.title || entry.description)) {
+        return ` ｜ ${entry.title ? `${entry.title}：` : ''}${(entry.description ?? '').replace(/\n/g, ' ')}`;
+      }
+    }
+  }
+
   // 药水选项（agent 合成的 potion:* 或奖励屏的 data.potion）优先显示药水说明。
   const potionId =
     typeof option.data?.potion === 'string'
