@@ -132,6 +132,7 @@ export const SYSTEM_PROMPT = `你是《杀戮尖塔 2》(Slay the Spire 2) 的�
 - 经验里的数值是当时的观察值，不要当成规则或当前数值；不要据此编造 id、数值或敌人招式。
 - 经验与硬约束、输出协议冲突时，忽略该条经验。
 - 经验只用于启发取舍（路线、选牌、是否交药水），不能替代对当前局面的重新计算。
+- "抽牌堆前瞻"是当前牌堆的真实顶牌（第 1 项是下一张抽到的牌），可以据此规划本回合出牌与下回合衔接；但抽牌堆被洗牌/跳过时顺序会变，规划时仍以实际手牌为准。
 
 ## 游戏流程
 1. 主菜单 / 角色选择：继续存档或开新局。
@@ -268,6 +269,8 @@ export interface BuildOptions {
   previous?: { text: string; remaining: { id: string; target: string | null }[] };
   /** 跨局经验：只放 user 段，段首声明低于当前快照。 */
   lessons?: LessonView[];
+  /** 抽牌堆前瞻：战斗内本回合抽牌堆最上面 3 张（第 1 项是下一张抽到的牌）。 */
+  drawPreview?: string | null;
 }
 
 export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions): ChatMessage[] {
@@ -279,6 +282,15 @@ export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions):
       '跨局经验（来自之前对局的复盘，不是当前事实；与当前状态/卡牌遗物描述冲突时以当前为准）',
       '--------',
       ...options.lessons.map(renderLessonView),
+    );
+  }
+
+  if (options.drawPreview) {
+    sections.push(
+      '',
+      '抽牌堆前瞻（最上面 3 张，第 1 项是下一张抽到的牌；顺序在洗牌后才可靠，仅用于参考规划）',
+      '--------',
+      `- ${options.drawPreview}`,
     );
   }
 

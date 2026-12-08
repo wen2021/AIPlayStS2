@@ -89,6 +89,9 @@ export class Agent {
   /** 等待日志节流。 */
   private lastWaitReason = '';
   private lastWaitLogAt = 0;
+  /** 抽牌堆前瞻：战斗中每回合决策前读取一次（draw 前 3 张），帮助模型规划出牌顺序。 */
+  private drawPreview: string | null = null;
+  private drawPreviewTurn = -1;
 
   private readonly bridge: BridgeClient;
   private readonly llm: LLM;
@@ -347,7 +350,8 @@ export class Agent {
       }
     }
 
-    // 2) 没有计划：问模型。
+    // 2) 没有计划：问模型。战斗内先做一次抽牌堆前瞻（每回合一次，回合变了才刷新）。
+    await this.refreshDrawPreview(snapshot);
     const lessons = this.collectLessons(snapshot, texts);
     const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions, lessons);
     this.steps += 1;
@@ -510,6 +514,32 @@ export class Agent {
     }
   }
 
+  /**
+   * 抽牌堆前瞻：战斗内每回合读一次 piles，取抽牌堆前 3 张 id。
+   * 模型因此能规划"下回合到手什么牌"，不再纯靠盲猜。
+   */
+  private async refreshDrawPreview(snapshot: ObserveSnapshot): Promise<void> {
+    if (snapshot.phase !== 'combat') {
+      this.drawPreview = null;
+      this.drawPreviewTurn = -1;
+      return;
+    }
+    const turn = snapshot.combat?.turn ?? 0;
+    if (this.drawPreviewTurn === turn && this.drawPreview !== null) return;
+    try {
+      const piles = await this.bridge.piles();
+      if (!piles.ok) {
+        this.drawPreview = null;
+        return;
+      }
+      const names = (piles.draw ?? []).slice(0, 3).map((c) => `${c.id}${c.upgraded ? '+' : ''}`);
+      this.drawPreview = names.length > 0 ? names.join('、') : '（空）';
+      this.drawPreviewTurn = turn;
+    } catch {
+      this.drawPreview = null;
+    }
+  }
+
   /** 读不到状态：节流重试；连续失败到阈值就停，避免游戏退出后无限空转。 */
   private async onObserveFailure(reason: string): Promise<void> {
     this.observeFailures += 1;
@@ -553,6 +583,7 @@ export class Agent {
       potions,
       previous,
       lessons,
+      drawPreview: this.drawPreview,
       blocked: [...this.blocked],
       plan: this.plan ? { steps: this.plan.steps, endturn: this.plan.endturn } : null,
       goal: this.options.goal?.(),

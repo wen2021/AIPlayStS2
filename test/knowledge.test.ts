@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   buildTags,
   clampNewConfidence,
   recomputeConfidence,
+  readLessons,
   renderLessons,
+  rewriteLessons,
   sanitizeTags,
   selectLessons,
   shouldArchive,
   type KnowledgeConfig,
   type Lesson,
 } from '../src/knowledge.ts';
-import { validateReflect } from '../src/reflect.ts';
+import { clusterFailures, reflectOnRun, validateReflect } from '../src/reflect.ts';
 import type { CardTextIndex } from '../src/context.ts';
+import type { RunSummary } from '../src/runlog.ts';
 import type { ObserveSnapshot } from '../src/types.ts';
 
 const cfg: KnowledgeConfig = {
@@ -57,6 +63,11 @@ test('sanitizeTags 只保留白名单前缀并去重', () => {
     'enemy:JAW_WORM',
   ]);
   assert.deepEqual(sanitizeTags('not-array'), []);
+});
+
+test('sanitizeTags 拒绝冒号后为空或只有空白的标签', () => {
+  assert.deepEqual(sanitizeTags(['enemy:', 'card:  ', 'relic:', 'enemy:JAW_WORM']), ['enemy:JAW_WORM']);
+  assert.deepEqual(sanitizeTags(['enemy:.', 'potion:']), []);
 });
 
 test('置信度：新条目裁到 [0.2,0.9]，既有条目按确认/推翻重算', () => {
@@ -188,4 +199,80 @@ test('shouldArchive：推翻两次或置信过低才归档', () => {
   assert.equal(shouldArchive(lesson({ contradict: 2 })), true);
   assert.equal(shouldArchive(lesson({ confidence: 0.2 })), true);
   assert.equal(shouldArchive(lesson({ contradict: 1, confidence: 0.6 })), false);
+});
+
+test('复盘落盘不丢新条目：append 后 verdict 重写必须含 created', async () => {
+  const dir = join(tmpdir(), 'kb-append-rewrite-test-' + Date.now());
+  mkdirSync(dir, { recursive: true });
+  // 既有 1 条 active 经验。
+  rewriteLessons(dir, [lesson({ id: 'L-OLD-001' })]);
+
+  const summary: RunSummary = {
+    runId: 'run-x',
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    partialStart: false,
+    character: 'IRONCLAD',
+    seed: 'S',
+    netMode: 'singleplayer',
+    result: 'lose',
+    endReason: 'game_over',
+    actReached: 1,
+    floorReached: 5,
+    finalHp: 0,
+    maxHp: 80,
+    deck: [],
+    relics: [],
+    potions: [],
+    hpTimeline: [],
+    keyDecisions: [],
+    failures: [
+      { floor: 1, id: 'play:1', status: 'failed' },
+      { floor: 1, id: 'play:1', status: 'failed' },
+      { floor: 2, id: 'play:2', status: 'failed' },
+    ],
+    anomalies: [],
+    knowledgeMode: 'full',
+    injectedLessonIds: [],
+  };
+
+  // 模型：新增 1 条 + 确认既有 1 条。
+  const fakeLlm = {
+    async chat(): Promise<string> {
+      return JSON.stringify({
+        lessons: [
+          {
+            character: 'IRONCLAD',
+            kind: 'strategy',
+            scope: { phase: 'combat', tags: ['card:BASH'] },
+            claim: '新经验',
+            detail: '',
+            evidence: '第1层观察',
+            confidence: 0.6,
+          },
+        ],
+        verdicts: [{ id: 'L-OLD-001', verdict: 'confirm', note: 'ok' }],
+      });
+    },
+  };
+
+  await reflectOnRun(fakeLlm as never, summary, { ...cfg, dir, autoApprove: false });
+
+  const after = readLessons(dir);
+  const ids = after.map((l) => l.id);
+  assert.ok(ids.includes('L-OLD-001'), '既有经验仍在');
+  assert.ok(after.length >= 2, `新经验必须保留，实际条目：${ids.join(',')}`);
+  assert.equal(after.find((l) => l.claim === '新经验')?.confirm, 0, '新条目未参与 verdict');
+  assert.equal(after.find((l) => l.id === 'L-OLD-001')?.confirm, 1, 'verdict 已生效');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('clusterFailures 同 id 只留最后一次', () => {
+  const clustered = clusterFailures([
+    { floor: 1, id: 'play:1', status: 'failed', reason: 'a' },
+    { floor: 1, id: 'play:1', status: 'failed', reason: 'b' },
+    { floor: 2, id: 'play:2', status: 'failed' },
+  ]);
+  assert.equal(clustered.length, 2);
+  assert.equal(clustered[0].reason, 'b');
 });

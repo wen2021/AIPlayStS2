@@ -45,7 +45,7 @@ export interface KnowledgeConfig {
   reflectMaxTokens: number;
 }
 
-/** 允许出现在 scope.tags 里的前缀；未知前缀直接丢弃。 */
+/** 标签合法形态：白名单前缀 + 冒号后有实体名；TAG_PREFIX 只用于快速初筛。 */
 const TAG_PREFIX = /^(enemy|card|relic|potion|event|power):/;
 
 export function lessonsFile(dir: string): string {
@@ -224,14 +224,17 @@ export function shouldArchive(lesson: Lesson): boolean {
   return lesson.contradict >= 2 || lesson.confidence < 0.3;
 }
 
-/** 过滤模型给出的标签：只保留白名单前缀，去重，最多 8 个。 */
+/** 过滤模型给出的标签：只保留白名单前缀且冒号后有实体名，去重，最多 8 个。 */
 export function sanitizeTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
     const tag = item.trim();
-    if (!TAG_PREFIX.test(tag)) continue;
+    const m = /^(enemy|card|relic|potion|event|power):(.+)$/.exec(tag);
+    if (!m) continue;
+    const entity = m[2].trim();
+    if (!entity || entity === '.') continue;
     if (!out.includes(tag)) out.push(tag);
     if (out.length >= 8) break;
   }

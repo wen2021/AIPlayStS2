@@ -198,7 +198,9 @@ export async function reflectOnRun(
 
   // 2) verdicts：确认/推翻既有经验，必要时归档。
   if (result.verdicts.length > 0) {
-    const byId = new Map(all.map((l) => [l.id, l]));
+    // 重新读取（含刚追加的新条目），避免用追加前的旧快照整体重写把新经验覆盖丢失。
+    const current = readLessons(cfg.dir);
+    const byId = new Map(current.map((l) => [l.id, l]));
     const archived: Lesson[] = [];
     for (const verdict of result.verdicts) {
       const lesson = byId.get(verdict.id);
@@ -213,7 +215,7 @@ export async function reflectOnRun(
       }
     }
     if (archived.length > 0) archiveLessons(cfg.dir, archived);
-    rewriteLessons(cfg.dir, all.filter((l) => l.status !== 'archived' || !archived.includes(l)));
+    rewriteLessons(cfg.dir, current.filter((l) => l.status !== 'archived' || !archived.includes(l)));
   }
 
   log(`复盘完成：新增 ${created.length} 条经验（${cfg.autoApprove ? 'active' : 'pending'}），处理 ${result.verdicts.length} 条反馈`);
@@ -229,10 +231,17 @@ function saveRaw(dir: string, runId: string, raw: string): void {
   }
 }
 
+/** 失败动作聚类：同一 id 只保留最后一次，减少复盘输入噪声（多次失败同因只算一次）。 */
+export function clusterFailures(failures: RunSummary['failures']): RunSummary['failures'] {
+  const map = new Map<string, RunSummary['failures'][number]>();
+  for (const f of failures) map.set(f.id, f);
+  return [...map.values()];
+}
+
 /** 复盘输入：把 RunSummary 压成有界文本，避免把整局日志塞给模型。 */
 export function renderFacts(summary: RunSummary): string {
   const decisions = summary.keyDecisions.slice(-20).map((d) => `- 层${d.floor ?? '?'} ${d.kind}: ${d.label}${d.reason ? `（${d.reason}）` : ''}`);
-  const failures = summary.failures.slice(-10).map((f) => `- 层${f.floor ?? '?'} ${f.id} → ${f.status}${f.reason ? `（${f.reason}）` : ''}`);
+  const failures = clusterFailures(summary.failures.slice(-40)).slice(-10).map((f) => `- 层${f.floor ?? '?'} ${f.id} → ${f.status}${f.reason ? `（${f.reason}）` : ''}`);
   const hp = summary.hpTimeline.slice(-12).map((h) => `第${h.act ?? '?'}幕层${h.floor ?? '?'}:${h.hp}`);
   return [
     `结果: ${summary.result}（${summary.endReason}）`,
