@@ -94,6 +94,10 @@ export class Agent {
   private drawPreviewTurn = -1;
   /** 事件选择：序号用于回填结果，pending 队列在下一轮快照读到后补写 event_result。 */
   private eventChoiceSeq = 0;
+  /** 最近一次成功动作的人话描述，用作进入选卡屏时的"触发来源"。 */
+  private lastActionNote: string | null = null;
+  /** 进入选卡屏时的触发来源快照；选牌过程中不随后续 card_select 动作改变。 */
+  private selectionTrigger: string | null = null;
   private pendingEventResults: {
     index: number;
     hp: number | null;
@@ -185,6 +189,17 @@ export class Agent {
     await this.trackRun(snapshot);
     // 事件选择的结果要用"选择之后"的快照算，这里补写上一轮的 event_result。
     this.flushEventResult(snapshot);
+    // 选卡屏：进入时快照触发来源（事件/升级/删牌服务等），选牌过程中保持不变。
+    const selecting = [...(snapshot.options ?? []), ...(snapshot.also ?? [])].some((o) =>
+      o.id.startsWith('card_select:'),
+    );
+    if (selecting) {
+      if (!this.selectionTrigger) {
+        this.selectionTrigger = this.lastActionNote ?? '未知（可能是事件、遗物或卡牌效果触发）';
+      }
+    } else {
+      this.selectionTrigger = null;
+    }
     // 相位/回合变化时清空失败屏蔽：新回合里同一张牌是新的机会。
     const phaseKey = `${snapshot.phase}|${snapshot.combat?.turn ?? ''}|${snapshot.run?.actFloor ?? ''}`;
     if (phaseKey !== this.blockedKey) {
@@ -596,6 +611,7 @@ export class Agent {
       previous,
       lessons,
       drawPreview: this.drawPreview,
+      selectionTrigger: this.selectionTrigger,
       blocked: [...this.blocked],
       plan: this.plan ? { steps: this.plan.steps, endturn: this.plan.endturn } : null,
       goal: this.options.goal?.(),
@@ -987,6 +1003,8 @@ export class Agent {
 
     if (note) {
       this.memory.push(prefix + note);
+      // 选卡屏内部的选择不覆盖触发来源，连续选牌时仍能看到最初是什么效果触发的。
+      if (!id.startsWith('card_select:')) this.lastActionNote = note;
       this.runlog.event({
         t: 'key_decision',
         floor: typeof floor === 'number' ? floor : null,

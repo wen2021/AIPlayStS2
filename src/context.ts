@@ -151,7 +151,8 @@ export const SYSTEM_PROMPT = `你是《杀戮尖塔 2》(Slay the Spire 2) 的�
 - play:<uid> 打出手牌，指向敌人时 target="enemy:<uid>"；不需要目标填 null。
 - endturn 结束回合。
 - reward:<type>:<i> 领取战斗奖励；skip 离开奖励屏（奖励已领完也必须用它退出）。
-- card:<i> 卡牌奖励三选一的第 i 张；card_select:<i> 其他选卡屏（升级/删牌/事件选牌）。
+- card:<i> 卡牌奖励三选一的第 i 张；card_select:<i> 其他选卡屏（升级/删牌/变化/加入手牌/事件选牌等）。
+  选卡目的由上下文「选卡屏」一行的触发来源决定，不要默认当成删牌。
   卡牌奖励屏出现 skip 表示跳过这次卡牌奖励（三张都无用或卡组已过厚时用）。
   选卡屏想放弃就用 card_select:cancel（以"其他选项"里实际出现的为准）；card_select:skip 只在它真的出现时才有。
 - select:<uid> 战斗内「手牌选择模式」的一张手牌（uid 就是该选项 data.uid）；
@@ -216,6 +217,7 @@ export const SYSTEM_PROMPT = `你是《杀戮尖塔 2》(Slay the Spire 2) 的�
 
 ## 非战斗原则
 - 选卡：优先补强当前角色与流派的核心（输出/防御/过牌/消耗联动），不要拿与现有卡组无关的牌；卡组过厚时宁可跳过。
+- 选卡屏（card_select）：先看上下文「选卡屏」的触发来源——事件、遗物或卡牌效果决定这次是升级、删除、变化还是加入手牌，再按目的挑牌；不要一律当删牌，也不要一律挑最强的牌。
 - 升级：优先提高关键牌的效率或稳定性，不平均强化所有牌。删卡和升级解决不同问题，不能互相替代。
 - 商店：优先关键遗物与能明显改善卡组的服务；钱不够就离开。购买前比较价格、当前金币与后续 Boss 前的需求，不因折扣买无用牌。
 - 休息：HP 低且后续路线危险时回血；状态健康时升级关键牌。不要机械套用固定百分比，要结合下一场战斗强度与恢复手段。
@@ -271,6 +273,8 @@ export interface BuildOptions {
   lessons?: LessonView[];
   /** 抽牌堆前瞻：战斗内本回合抽牌堆最上面 3 张（第 1 项是下一张抽到的牌）。 */
   drawPreview?: string | null;
+  /** 进入选卡屏前的触发动作（事件/升级/删牌服务等）：决定这次选牌的目的。 */
+  selectionTrigger?: string | null;
 }
 
 export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions): ChatMessage[] {
@@ -291,6 +295,17 @@ export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions):
       '抽牌堆前瞻（最上面 3 张，第 1 项是下一张抽到的牌；顺序在洗牌后才可靠，仅用于参考规划）',
       '--------',
       `- ${options.drawPreview}`,
+    );
+  }
+
+  if (options.selectionTrigger) {
+    sections.push(
+      '',
+      '选卡屏（目的由触发来源决定，不要默认当成删牌）',
+      '--------',
+      `- 触发来源：${options.selectionTrigger}`,
+      '- 触发效果是"升级/变化/加入手牌/复制"时，选最值得被该效果作用的牌；只有来源明确是删除或移除时，才按删牌思路选最差的牌。',
+      '- 若不确定目的，选一张无论被升级/删除/变化都不会严重破坏卡组的牌，不要凭空假设。',
     );
   }
 
