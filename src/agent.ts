@@ -118,6 +118,8 @@ export class Agent {
   private lastFloor: number | null = null;
   private lastWin: boolean | null = null;
   private endReason: EndReason = 'unknown';
+  /** 本局终局已结算（防止在 game_over 屏每轮重复记录/复盘）。 */
+  private gameOverRecorded = false;
 
   constructor(bridge: BridgeClient, llm: LLM, options: AgentOptions) {
     this.bridge = bridge;
@@ -286,19 +288,25 @@ export class Agent {
 
     this.trackCombatHp(snapshot);
 
-    // 局终：不再操作，直接收尾。
-    if (snapshot.end?.hasRunEnded) {
-      log(`检测到局终（${snapshot.end.win ? '胜利' : '失败'}）`);
-      this.memory.push(`局终：${snapshot.end.win ? '胜利' : '失败'}`);
-      this.lastWin = snapshot.end.win === true;
-      this.endReason = 'game_over';
-      this.runlog.event({
-        t: 'run_end_detected',
-        win: this.lastWin,
-        floor: snapshot.run?.actFloor ?? null,
-      });
-      this.running = false;
-      return;
+    // 局终：先结算本局（记录 + 复盘），但不停止运行——继续让模型操作终局屏回菜单，可连打下一局。
+    const endedNow = snapshot.end?.hasRunEnded === true || snapshot.phase === 'game_over';
+    if (endedNow) {
+      if (!this.gameOverRecorded) {
+        this.gameOverRecorded = true;
+        const win = typeof snapshot.end?.win === 'boolean' ? snapshot.end.win : null;
+        log(`检测到局终（${win === null ? '胜负未知' : win ? '胜利' : '失败'}）→ 结算本局`);
+        this.memory.push(`局终：${win === null ? '未知' : win ? '胜利' : '失败'}`);
+        this.lastWin = win;
+        this.endReason = 'game_over';
+        this.runlog.event({
+          t: 'run_end_detected',
+          win,
+          floor: snapshot.run?.actFloor ?? null,
+        });
+        await this.finalizeRun(win === true ? 'win' : win === false ? 'lose' : 'abort', 'game_over', true);
+      }
+    } else if (!this.runlog.started) {
+      this.gameOverRecorded = false;
     }
 
     // 同回合已有多张牌打不出去：桥给的能量/费用/可打出状态与实际不符（见桥文档第 8 条），
@@ -456,7 +464,8 @@ export class Agent {
       }
     }
 
-    if (!this.runlog.started && hasRun) this.startRun(snapshot);
+    // game_over 屏仍带上一局的 seed/层数：等回到菜单或进入新局再开记录，避免给已结算的局重开一条。
+    if (!this.runlog.started && hasRun && snapshot.phase !== 'game_over') this.startRun(snapshot);
     if (!this.runlog.started) return;
 
     if (actIndex !== null && actIndex !== this.lastActIndex) {
@@ -491,6 +500,10 @@ export class Agent {
     this.lastRunSeed = snapshot.run?.seed ?? null;
     this.lastActIndex = typeof snapshot.run?.actIndex === 'number' ? snapshot.run.actIndex : null;
     this.lastFloor = typeof snapshot.run?.actFloor === 'number' ? snapshot.run.actFloor : null;
+    // 新局开始：重置上一局的终局状态，保证本局结束时能再次结算。
+    this.gameOverRecorded = false;
+    this.lastWin = null;
+    this.endReason = 'unknown';
     log(`本局记录开始：${runId}${partialStart ? '（局中启动）' : ''}`);
   }
 

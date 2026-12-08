@@ -319,6 +319,24 @@ test('RunLog 从事件重建事件选择并回填结果', () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test('RunLog 结算后可重新开新局（否则同进程后续对局永远不记录）', () => {
+  const dir = join(tmpdir(), 'runlog-restart-test-' + Date.now());
+  const runlog = new RunLog(dir, 3, 'full');
+  runlog.start({ character: 'IRONCLAD', seed: 'S1', netMode: 'singleplayer', partialStart: false });
+  runlog.event({ t: 'state', floor: 3, hp: 50 });
+  const first = runlog.finalize('lose', 'game_over');
+  assert.ok(first);
+  assert.equal(runlog.started, false, '结算后应允许开始新局');
+
+  const secondId = runlog.start({ character: 'IRONCLAD', seed: 'S2', netMode: 'singleplayer', partialStart: false });
+  assert.notEqual(secondId, first?.runId);
+  runlog.event({ t: 'state', floor: 2, hp: 60 });
+  const second = runlog.finalize('win', 'game_over');
+  assert.equal(second?.result, 'win');
+  assert.equal(second?.floorReached, 2);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('clusterFailures 同 id 只留最后一次', () => {  const clustered = clusterFailures([
     { floor: 1, id: 'play:1', status: 'failed', reason: 'a' },
     { floor: 1, id: 'play:1', status: 'failed', reason: 'b' },

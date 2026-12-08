@@ -319,6 +319,8 @@ export class RunLog {
       /* fail-open */
     }
     this.finalized = true;
+    // 清空当前局：同一进程继续打下一局时才能重新 start，否则后续对局永远不会被记录/复盘。
+    this.current = null;
     this.prune();
     return summary;
   }
