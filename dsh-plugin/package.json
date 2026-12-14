@@ -1,0 +1,27 @@
+{
+  "name": "@local/dsh-sts2-gamebridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Play Slay the Spire 2 from DSH through the local GameBridge semantic observe/act API.",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "skills",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

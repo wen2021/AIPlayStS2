@@ -1,0 +1,3 @@
+- insert:
+    - id: sts2-gamebridge
+      name: '@local/dsh-sts2-gamebridge'
