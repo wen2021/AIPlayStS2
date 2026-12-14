@@ -1,5 +1,18 @@
 import type { BridgeClient } from './bridge.ts';
-import { buildMessages, pickCardId, type ApiResult, type CardTextIndex, type HistoryEntry, type LessonView, type PotionTextIndex, type PowerTextIndex } from './context.ts';
+import {
+  buildMessages,
+  eventTextKeys,
+  isCardOption,
+  pickCardId,
+  pickRelicId,
+  type ApiResult,
+  type CardTextIndex,
+  type EventTextIndex,
+  type HistoryEntry,
+  type LessonView,
+  type PotionTextIndex,
+  type PowerTextIndex,
+} from './context.ts';
 import { writeContext } from './contextlog.ts';
 import { fallbackDecision, parseDecision, type Decision, type PlanStep } from './decision.ts';
 import type { KnowledgeSettings } from './config.ts';
@@ -58,6 +71,9 @@ export class Agent {
   private readonly powerText = new Map<string, { title: string; description: string }>();
   /** 药水文本缓存：key = 药水 id；描述可能含未解析的 {Var} 占位符。 */
   private readonly potionText = new Map<string, { title: string; description: string }>();
+  /** 事件文本缓存：key = 完整 loc key；查不到也缓存空串，避免每步重查同一事件页。 */
+  private readonly eventText = new Map<string, string>();
+  private eventTextWarned = false;
   /** 本回合已因"还剩能量/手牌"重新问过一次模型的标记，防死循环。 */
   private reAskedTurn = -1;
   /** 本回合 play 失败次数：连续多张牌打不出，说明桥给的费用/可打出状态与游戏不符。 */
@@ -89,9 +105,9 @@ export class Agent {
   /** 等待日志节流。 */
   private lastWaitReason = '';
   private lastWaitLogAt = 0;
-  /** 抽牌堆前瞻：战斗中每回合决策前读取一次（draw 前 3 张），帮助模型规划出牌顺序。 */
+  /** 抽牌堆前瞻：战斗中每次决策前按"战斗/回合/牌堆计数"刷新 draw 前 3 张，帮助模型规划出牌顺序。 */
   private drawPreview: string | null = null;
-  private drawPreviewTurn = -1;
+  private drawPreviewKey = '';
   /** 事件选择：序号用于回填结果，pending 队列在下一轮快照读到后补写 event_result。 */
   private eventChoiceSeq = 0;
   /** 最近一次成功动作的人话描述，用作进入选卡屏时的"触发来源"。 */
@@ -211,6 +227,8 @@ export class Agent {
       this.unverifiedCounts.clear();
       this.silentUntil = 0;
       this.playFailuresThisTurn = 0;
+      // "计划执行完但还有能量"的重问标记按回合生效；新战斗的回合号会从 1 重新开始，必须一起清掉。
+      this.reAskedTurn = -1;
     }
 
     // interactive 是桥给出的唯一就绪判据：动画/敌回合/过渡都在这拦掉。
@@ -336,6 +354,7 @@ export class Agent {
     const relics = await this.collectRelicTexts(snapshot);
     const powers = await this.collectPowerTexts(snapshot);
     const potions = await this.collectPotionTexts(snapshot);
+    const eventTexts = await this.collectEventTexts(snapshot);
 
     const scope = this.planScope(snapshot);
     if (this.lastDecision && this.lastDecision.scope !== scope) this.lastDecision = null;
@@ -385,10 +404,10 @@ export class Agent {
       }
     }
 
-    // 2) 没有计划：问模型。战斗内先做一次抽牌堆前瞻（每回合一次，回合变了才刷新）。
+    // 2) 没有计划：问模型。战斗内先做一次抽牌堆前瞻（战斗/回合/牌堆计数变化才刷新）。
     await this.refreshDrawPreview(snapshot);
     const lessons = this.collectLessons(snapshot, texts);
-    const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions, lessons);
+    const { decision, raw } = await this.decide(snapshot, texts, relics, powers, potions, eventTexts, lessons);
     this.steps += 1;
     this.runlog.event({
       t: 'decision',
@@ -555,17 +574,18 @@ export class Agent {
   }
 
   /**
-   * 抽牌堆前瞻：战斗内每回合读一次 piles，取抽牌堆前 3 张 id。
-   * 模型因此能规划"下回合到手什么牌"，不再纯靠盲猜。
+   * 抽牌堆前瞻：战斗内按"战斗作用域 + 三堆计数"刷新，取抽牌堆前 3 张 id。
+   * 只按回合缓存会在两种情况下给出过期顶牌：换战斗后回合号又从 1 开始；
+   * 同一回合内打出抽牌/弃牌牌后牌堆已经变了。缓存 key 带上计数即可两者都覆盖。
    */
   private async refreshDrawPreview(snapshot: ObserveSnapshot): Promise<void> {
     if (snapshot.phase !== 'combat') {
       this.drawPreview = null;
-      this.drawPreviewTurn = -1;
+      this.drawPreviewKey = '';
       return;
     }
-    const turn = snapshot.combat?.turn ?? 0;
-    if (this.drawPreviewTurn === turn && this.drawPreview !== null) return;
+    const key = drawPreviewCacheKey(snapshot);
+    if (this.drawPreviewKey === key && this.drawPreview !== null) return;
     try {
       const piles = await this.bridge.piles();
       if (!piles.ok) {
@@ -574,7 +594,7 @@ export class Agent {
       }
       const names = (piles.draw ?? []).slice(0, 3).map((c) => `${c.id}${c.upgraded ? '+' : ''}`);
       this.drawPreview = names.length > 0 ? names.join('、') : '（空）';
-      this.drawPreviewTurn = turn;
+      this.drawPreviewKey = key;
     } catch {
       this.drawPreview = null;
     }
@@ -603,6 +623,7 @@ export class Agent {
     relics: Record<string, { title: string; description: string }>,
     powers: PowerTextIndex,
     potions: PotionTextIndex,
+    eventTexts: EventTextIndex,
     lessons: LessonView[],
   ): Promise<{ decision: Decision; raw: string }> {
     const scope = this.planScope(snapshot);
@@ -621,6 +642,7 @@ export class Agent {
       relics,
       powers,
       potions,
+      eventTexts,
       previous,
       lessons,
       drawPreview: this.drawPreview,
@@ -848,13 +870,58 @@ export class Agent {
     return out;
   }
 
-  /** 桥的 potion:use 只认敌人槽位；observe 的 enemy:<uid> 需要转成 target.data.slot。 */
+  /**
+   * 事件文本：observe 只给 loc key（BIG_FISH.pages.INITIAL.options.FISH），不查表模型看不懂代价与收益。
+   * 走 /api/text?table=events；查不到也缓存空串，避免同一事件页每步重查。
+   */
+  private async collectEventTexts(snapshot: ObserveSnapshot): Promise<EventTextIndex> {
+    if (snapshot.phase !== 'event_choice') return {};
+    const keys = eventTextKeys(snapshot);
+    if (keys.length === 0) return {};
+
+    const missing = keys.filter((key) => !this.eventText.has(key));
+    for (let i = 0; i < missing.length; i += MAX_TEXT_IDS) {
+      const batch = missing.slice(i, i + MAX_TEXT_IDS);
+      try {
+        const response = await this.bridge.text(batch, 'events');
+        if (!response.ok) {
+          if (!this.eventTextWarned) {
+            log(`事件文本读取失败（后续忽略）：${short(response.error ?? 'unknown')}`);
+            this.eventTextWarned = true;
+          }
+          continue;
+        }
+        const byKey = new Map((response.texts ?? []).map((t) => [t.key.toLowerCase(), t.text]));
+        for (const key of batch) {
+          this.eventText.set(key, cleanText(byKey.get(key.toLowerCase()) ?? ''));
+        }
+      } catch (error) {
+        if (!this.eventTextWarned) {
+          log(`事件文本读取异常（后续忽略）：${short((error as Error).message)}`);
+          this.eventTextWarned = true;
+        }
+      }
+    }
+
+    const out: EventTextIndex = {};
+    for (const key of keys) {
+      const text = this.eventText.get(key);
+      if (text) out[key] = text;
+    }
+    return out;
+  }
+
+  /**
+   * 桥的 potion:use 支持整数槽位与 enemy:<uid>。优先用 targets[].data.slot，
+   * 槽位缺失时直接把 enemy:<uid> 交给桥解析；不要退成 null（桥会默认第一个存活敌人，等于静默改目标）。
+   */
   private potionTarget(id: string, target: string | null, snapshot: ObserveSnapshot): string | null {
     if (!id.startsWith('potion:use:') || !target || !target.startsWith('enemy:')) return target;
-    const slot = (snapshot.targets ?? []).find((t) => t.id === target)?.data?.slot;
-    if (typeof slot === 'number') return String(slot);
-    log(`药水目标 ${target} 没有槽位信息（桥未输出 data.slot），交给桥默认选第一个存活敌人`);
-    return null;
+    const resolved = potionBridgeTarget(target, snapshot);
+    if (resolved === target) {
+      log(`药水目标 ${target} 没有 data.slot，直接交给桥按 enemy:<uid> 解析`);
+    }
+    return resolved;
   }
 
   private async execute(decision: Decision, snapshot: ObserveSnapshot): Promise<void> {
@@ -1015,8 +1082,18 @@ export class Agent {
     else if (id.startsWith('relic:')) note = `遗物：${label}`;
     else if (id.startsWith('treasure:relic:')) note = `宝箱遗物：${label}`;
     else if (id.startsWith('map:')) note = `路线：${id.slice('map:'.length)} ${option?.label ?? ''}`.trim();
-    else if (id.startsWith('event:')) note = `事件：${option?.data?.titleKey ?? option?.data?.textKey ?? label}`;
-    else if (id.startsWith('potion:use:')) note = `使用药水：${label}`;
+    else if (id.startsWith('event:')) {
+      const titleKey = typeof option?.data?.titleKey === 'string' ? option.data.titleKey.trim() : '';
+      // 事件选项本身只有 loc key；如果本轮已查到本地化标题，就用可读标题做触发来源。
+      const localized = titleKey ? (this.eventText.get(titleKey) ?? '') : '';
+      note = `事件：${localized || titleKey || option?.data?.textKey || label}`;
+    } else if (id.startsWith('potion:use:')) note = `使用药水：${label}`;
+
+    // 战斗内打出卡牌也可能触发选卡屏（升级/变化/加入手牌），必须更新触发来源；
+    // 但不写入本局关键决定记忆（避免每张牌都占一行）。
+    if (id.startsWith('play:')) {
+      this.lastActionNote = playTriggerNote(id, label);
+    }
 
     if (note) {
       this.memory.push(prefix + note);
@@ -1085,22 +1162,16 @@ export class Agent {
 
   /** 战斗结束时记录剩余 HP，供后续路线/休息决策参考。 */
   private trackCombatHp(snapshot: ObserveSnapshot): void {
-    const hp = snapshot.player?.hp;
-    if (snapshot.phase === 'combat') {
-      if (typeof hp === 'number') this.lastCombatHp = hp;
-      return;
-    }
-    if (!this.lastCombatHp || typeof hp !== 'number') return;
-    if (hp !== this.lastCombatHp) {
-      this.memory.push(`战斗结束：HP ${this.lastCombatHp} → ${hp}`);
-      this.runlog.event({
-        t: 'combat_end',
-        floor: snapshot.run?.actFloor ?? null,
-        hpBefore: this.lastCombatHp,
-        hpAfter: hp,
-      });
-      this.lastCombatHp = null;
-    }
+    const step = stepCombatHp(this.lastCombatHp, snapshot);
+    this.lastCombatHp = step.lastCombatHp;
+    if (!step.ended) return;
+    this.memory.push(`战斗结束：HP ${step.ended.before} → ${step.ended.after}`);
+    this.runlog.event({
+      t: 'combat_end',
+      floor: snapshot.run?.actFloor ?? null,
+      hpBefore: step.ended.before,
+      hpAfter: step.ended.after,
+    });
   }
 
   /** 遗物文本：只请求缓存里没有的 id；描述里的 {Var} 是桥没解析的数值。 */
@@ -1108,12 +1179,10 @@ export class Agent {
     snapshot: ObserveSnapshot,
   ): Promise<Record<string, { title: string; description: string }>> {
     const ids = new Set((snapshot.player?.relics ?? []).map((r) => r.id));
-    // 商店/事件货架上的遗物也要文本：否则模型只看到 FAKE_SNECKO_EYE 这类 id，无法判断价值。
+    // 遗物三选一/宝箱/奖励/事件给出的遗物也要文本：否则模型只看到 SOZU、ANCHOR 这类 id，无法判断取舍。
     for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
-      if (!option.id.startsWith('shop:')) continue;
-      const item = typeof option.data?.item === 'string' ? option.data.item : '';
-      const category = typeof option.data?.category === 'string' ? option.data.category : '';
-      if (item && (category === 'relic' || category === '')) ids.add(item);
+      const relicId = pickRelicId(option);
+      if (relicId) ids.add(relicId);
     }
     const missing = [...ids].filter((id) => !this.relicText.has(id));
     if (missing.length > 0) {
@@ -1121,11 +1190,12 @@ export class Agent {
         const keys = missing.flatMap((id) => [`${id}.title`, `${id}.description`]);
         const response = await this.bridge.text(keys, 'relics');
         if (response.ok && response.texts) {
-          const byKey = new Map(response.texts.map((t) => [t.key, t.text]));
+          // loc key 是"ID 大写 + 后缀小写"的混合形态，按小写匹配，避免大小写差异导致查不到。
+          const byKey = new Map(response.texts.map((t) => [t.key.toLowerCase(), t.text]));
           for (const id of missing) {
             this.relicText.set(id, {
-              title: cleanText(byKey.get(`${id}.title`) ?? ''),
-              description: cleanText(byKey.get(`${id}.description`) ?? ''),
+              title: cleanText(byKey.get(`${id}.title`.toLowerCase()) ?? ''),
+              description: cleanText(byKey.get(`${id}.description`.toLowerCase()) ?? ''),
             });
           }
         }
@@ -1209,6 +1279,14 @@ export class Agent {
           .map((o: ObserveOption) => String(o.data!.uid));
         await this.fetchUidTexts(uids, byUid);
       } else {
+        // 卡牌奖励等屏的选项带实例 uid：优先拿含当前数值的完整文本，而不是模板里的 {Damage}。
+        const uids = [...(snapshot.options ?? []), ...(snapshot.also ?? [])]
+          .filter((o: ObserveOption) => {
+            const uid = o.data?.uid;
+            return typeof uid === 'number' && uid > 0;
+          })
+          .map((o: ObserveOption) => String(o.data?.uid));
+        await this.fetchUidTexts(uids, byUid);
         await this.fillIdTexts(snapshot);
       }
     } catch (error) {
@@ -1244,14 +1322,16 @@ export class Agent {
     for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
       // 药水选项不是卡牌：文本走 potions 表，不在这里查 cards。
       if (option.id.startsWith('potion:')) continue;
-      // 商店里的遗物/药水不是卡牌，查 cards 表只会白跑。
-      const category = typeof option.data?.category === 'string' ? option.data.category : '';
-      if (category && category !== 'card' && category !== 'colorless') continue;
-      add(pickCardId(option), option.label?.endsWith('+') === true);
+      // 批量/组队选项带 cards 列表（卡牌奖励、卡牌组选择、事件给牌）：先收下，再决定是否跳过。
       const cards = option.data?.cards;
       if (Array.isArray(cards)) {
         for (const card of cards) if (typeof card === 'string' && /^[A-Z][A-Z0-9_]*$/.test(card)) add(card, false);
       }
+      // 遗物选项（relic:/treasure:relic:/奖励/事件）不是卡牌，查 cards 表只会白跑并把 id 当牌名。
+      if (pickRelicId(option)) continue;
+      // 只有卡牌类选项才查 cards 模板；rest:SMITH、event:PROCEED 这类大写 label 不是牌。
+      if (!isCardOption(option)) continue;
+      add(pickCardId(option), option.label?.endsWith('+') === true);
     }
     for (const card of snapshot.player?.deck ?? []) add(card.id, card.upgraded === true);
 
@@ -1328,4 +1408,54 @@ function decisionKind(id: string): string {
   if (id.startsWith('event:')) return 'event';
   if (id.startsWith('potion:')) return 'potion';
   return 'other';
+}
+
+/**
+ * 抽牌堆前瞻缓存 key：战斗作用域（幕+层+回合）+ 三堆计数。
+ * 换战斗后回合号会重新从 1 开始，只按 turn 会复用上一场战斗的顶牌；
+ * 同回合内抽牌/弃牌后计数变化也必须刷新。
+ */
+export function drawPreviewCacheKey(snapshot: ObserveSnapshot): string {
+  const piles = snapshot.combat?.piles ?? {};
+  return [
+    'combat',
+    snapshot.run?.actIndex ?? '',
+    snapshot.run?.actFloor ?? '',
+    snapshot.combat?.turn ?? '',
+    piles.draw ?? '',
+    piles.discard ?? '',
+    piles.exhaust ?? '',
+  ].join('|');
+}
+
+/**
+ * 战斗 HP 跟踪的纯状态转移：
+ * 战斗中持续记录最新 HP；离开战斗时清空记录，只有 HP 真的变化才产出"战斗结束"事件。
+ * 这样战斗后休息回血不会被误记成战斗中掉血/回血。
+ */
+export function stepCombatHp(
+  lastCombatHp: number | null,
+  snapshot: ObserveSnapshot,
+): { lastCombatHp: number | null; ended: { before: number; after: number } | null } {
+  const hp = snapshot.player?.hp;
+  // hand_select 也带 combat 块，是战斗中的暂停屏；不能把它当成"战斗结束"。
+  const inCombat = snapshot.phase === 'combat' || snapshot.combat != null;
+  if (inCombat) {
+    return { lastCombatHp: typeof hp === 'number' ? hp : lastCombatHp, ended: null };
+  }
+  if (lastCombatHp === null) return { lastCombatHp: null, ended: null };
+  const after = typeof hp === 'number' ? hp : null;
+  const ended = after !== null && after !== lastCombatHp ? { before: lastCombatHp, after } : null;
+  return { lastCombatHp: null, ended };
+}
+
+/** 药水目标：有 data.slot 用槽位，没有就保留 enemy:<uid> 交给桥解析（null 会退成第一个存活敌人）。 */
+export function potionBridgeTarget(target: string, snapshot: ObserveSnapshot): string {
+  const slot = (snapshot.targets ?? []).find((t) => t.id === target)?.data?.slot;
+  return typeof slot === 'number' ? String(slot) : target;
+}
+
+/** 出牌动作的人话描述，用作进入选卡屏时的触发来源。 */
+export function playTriggerNote(id: string, label: string): string {
+  return `打出：${label || id.slice('play:'.length)}`;
 }

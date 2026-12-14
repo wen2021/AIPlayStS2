@@ -23,6 +23,9 @@ export type PowerTextIndex = Record<string, { title: string; description: string
 /** 药水文本索引：key = 药水 id；description 里可能保留 {Var} 占位符。 */
 export type PotionTextIndex = Record<string, { title: string; description: string }>;
 
+/** 事件文本索引：key = 完整 loc key（如 BIG_FISH.pages.INITIAL.options.FISH.title）；值已剥 BBCode。 */
+export type EventTextIndex = Record<string, string>;
+
 /** 注入用经验视图：只保留渲染需要的字段，避免上下文层依赖完整经验库。 */
 export interface LessonView {
   kind: string;
@@ -267,6 +270,8 @@ export interface BuildOptions {
   powers?: PowerTextIndex;
   /** 药水文本：药水 id → 中文名 + 静态效果说明。 */
   potions?: PotionTextIndex;
+  /** 事件文本：完整 loc key → 当前语言文本；用于事件正文与选项文案。 */
+  eventTexts?: EventTextIndex;
   /** 同一房间内被打断的上次决策：原始输出 + 剩余步骤。 */
   previous?: { text: string; remaining: { id: string; target: string | null }[] };
   /** 跨局经验：只放 user 段，段首声明低于当前快照。 */
@@ -278,7 +283,11 @@ export interface BuildOptions {
 }
 
 export function buildMessages(snapshot: ObserveSnapshot, options: BuildOptions): ChatMessage[] {
-  const sections: string[] = ['当前状态', '--------', renderState(snapshot, options.texts, options.relics, options.powers, options.potions)];
+  const sections: string[] = [
+    '当前状态',
+    '--------',
+    renderState(snapshot, options.texts, options.relics, options.powers, options.potions, options.eventTexts),
+  ];
 
   if (options.lessons && options.lessons.length > 0) {
     sections.push(
@@ -378,6 +387,7 @@ export function renderState(
   relics?: Record<string, { title: string; description: string }>,
   powers?: PowerTextIndex,
   potions?: PotionTextIndex,
+  eventTexts?: EventTextIndex,
 ): string {
   const lines: string[] = [];
   lines.push(`阶段: ${snapshot.phase}${snapshot.interactive === false ? '（不可交互）' : ''}`);
@@ -418,20 +428,23 @@ export function renderState(
     );
   }
 
+  const eventIntro = renderEventIntro(snapshot, eventTexts);
+  if (eventIntro) lines.push(eventIntro);
+
   lines.push('选项:');
   const mainOptions = (snapshot.options ?? []).filter((o) => o.enabled !== false);
   if (mainOptions.length === 0) lines.push('- （无可用选项）');
-  for (const option of mainOptions) lines.push(renderOption(option, texts, potions, relics));
+  for (const option of mainOptions) lines.push(renderOption(option, texts, potions, relics, eventTexts));
 
   const disabled = (snapshot.options ?? []).filter((o) => o.enabled === false);
   if (disabled.length > 0) {
     lines.push('不可用选项（不要选择）:');
-    for (const option of disabled) lines.push(renderOption(option, texts, potions, relics));
+    for (const option of disabled) lines.push(renderOption(option, texts, potions, relics, eventTexts));
   }
 
   if (snapshot.also && snapshot.also.length > 0) {
     lines.push('其他选项:');
-    for (const option of snapshot.also) lines.push(renderOption(option, texts, potions, relics));
+    for (const option of snapshot.also) lines.push(renderOption(option, texts, potions, relics, eventTexts));
   }
 
   if (snapshot.targets && snapshot.targets.length > 0) {
@@ -491,30 +504,34 @@ function renderOption(
   texts?: CardTextIndex,
   potions?: PotionTextIndex,
   relics?: Record<string, { title: string; description: string }>,
+  eventTexts?: EventTextIndex,
 ): string {
   const state = option.enabled === false ? '（不可用）' : '';
   const data = option.data ? ` ${compactData(option.data)}` : '';
-  const text = renderOptionText(option, texts, potions, relics);
+  const text = renderOptionText(option, texts, potions, relics, eventTexts);
   return `- ${option.id} [${option.kind ?? '?'}] ${option.label ?? ''}${state}${data}${text}`;
 }
 
-/** 把牌面/药水/商店商品文本挂到选项后面：手牌用 uid 查实例，其它屏用 id 查模板。 */
+/** 把牌面/药水/遗物/事件文本挂到选项后面：手牌用 uid 查实例，其它屏用 id 查模板。 */
 function renderOptionText(
   option: ObserveOption,
   texts?: CardTextIndex,
   potions?: PotionTextIndex,
   relics?: Record<string, { title: string; description: string }>,
+  eventTexts?: EventTextIndex,
 ): string {
   // 商店条目：按 category 从对应文本表取，查不到就不显示（不猜效果）。
   if (option.id.startsWith('shop:')) {
     const item = typeof option.data?.item === 'string' ? option.data.item : '';
     if (item) {
       const category = String(option.data?.category ?? '');
+      const uid = option.data?.uid;
       const entry =
         category === 'potion'
           ? potions?.[item]
           : category === 'card' || category === 'colorless'
-            ? texts?.byId?.[item]
+            ? // Blitz 商店会带卡牌实例 uid；有实例文本就优先用当前数值，没有再用模板。
+              (typeof uid === 'number' && uid > 0 ? texts?.byUid[String(uid)] : undefined) ?? texts?.byId?.[item]
             : relics?.[item];
       if (entry && (entry.title || entry.description)) {
         return ` ｜ ${entry.title ? `${entry.title}：` : ''}${(entry.description ?? '').replace(/\n/g, ' ')}`;
@@ -535,7 +552,28 @@ function renderOptionText(
     return ` ｜ ${text.title ? `${text.title}：` : ''}${(text.description ?? '').replace(/\n/g, ' ')}`;
   }
 
+  // 事件选项：只有 loc key 时模型无法判断代价与收益，这里补本地化文案；若同时给遗物也一并说明。
+  if (option.id.startsWith('event:')) {
+    const text = renderEventOptionText(option, eventTexts, relics);
+    if (text) return text;
+  }
+
+  // 遗物选择/宝箱/奖励屏：id 不是卡牌，按遗物文本渲染（避免只看到 id 就做取舍）。
+  const relicId = pickRelicId(option);
+  if (relicId) {
+    const text = relics?.[relicId];
+    if (text && (text.title || text.description)) {
+      return ` ｜ ${text.title ? `${text.title}：` : ''}${flatText(text.description ?? '', 160)}`;
+    }
+  }
+
   if (!texts) return '';
+
+  // 卡牌实例（如卡牌奖励 data.uid）：用实例文本，拿得到当前生效数值。
+  if (typeof option.data?.uid === 'number' && option.data.uid > 0) {
+    const rendered = renderCardText(texts.byUid[String(option.data.uid)]);
+    if (rendered) return rendered;
+  }
 
   if (option.id.startsWith('play:')) {
     const uid = option.id.slice('play:'.length);
@@ -547,10 +585,19 @@ function renderOptionText(
     return renderCardText(texts.byUid[String(option.data.uid)]);
   }
 
+  // 只有卡牌类选项才允许把 label/id 当卡牌 id；rest:SMITH、event:PROCEED 这类大写 label 不是牌。
+  if (!isCardOption(option)) return '';
   const id = pickCardId(option);
   if (!id) return '';
   const upgraded = option.label?.endsWith('+') || (option.data && option.data.upgraded === true);
   return renderCardText(texts.byId[`${id}${upgraded ? '+' : ''}`]);
+}
+
+/** 这个选项是否真的是"卡牌"（卡牌奖励/选卡屏/商店卡牌），避免把 SMITH、PROCEED 当牌名查。 */
+export function isCardOption(option: ObserveOption): boolean {
+  if (option.id.startsWith('card:') || option.id.startsWith('card_select:')) return true;
+  const category = typeof option.data?.category === 'string' ? option.data.category : '';
+  return category === 'card' || category === 'colorless';
 }
 
 /** 从选项里提取卡牌模型 id（手牌以外的屏）。 */
@@ -563,6 +610,101 @@ export function pickCardId(option: ObserveOption): string | null {
     if (m) return m[1];
   }
   return null;
+}
+
+/**
+ * 从选项里提取遗物 id：遗物三选一用 data.id，宝箱/奖励/事件用 data.relic，
+ * 商店货架用 category=relic + data.item。遗物 id 不能当卡牌 id 查。
+ */
+export function pickRelicId(option: ObserveOption): string | null {
+  const data = option.data ?? {};
+  if (typeof data.relic === 'string' && data.relic) return data.relic;
+  const category = typeof data.category === 'string' ? data.category : '';
+  if (category === 'relic' && typeof data.item === 'string' && data.item) return data.item;
+  if (option.kind === 'relic_choice' || option.id.startsWith('relic:') || option.id.startsWith('treasure:relic:')) {
+    if (typeof data.id === 'string' && data.id) return data.id;
+  }
+  return null;
+}
+
+/**
+ * 事件文本所需的 loc key：选项标题、选项正文，以及从选项 key 反推的事件标题/正文。
+ * 事件 observe 只给 key，不给本地化文本；不查表模型只能看到 BIG_FISH.pages.INITIAL.options.FISH 这类字符串。
+ */
+export function eventTextKeys(snapshot: ObserveSnapshot): string[] {
+  const keys = new Set<string>();
+  for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+    const data = option.data ?? {};
+    const titleKey = typeof data.titleKey === 'string' ? data.titleKey.trim() : '';
+    const textKey = typeof data.textKey === 'string' ? data.textKey.trim() : '';
+    if (titleKey) keys.add(titleKey);
+    if (textKey) keys.add(`${textKey}.description`);
+
+    const base = titleKey.includes('.options.') ? titleKey : textKey;
+    if (!base.includes('.options.')) continue;
+    const page = base.split('.options.')[0];
+    if (!page) continue;
+    keys.add(`${page}.description`);
+    const eventId = page.split('.pages.')[0];
+    if (eventId) keys.add(`${eventId}.title`);
+  }
+  return [...keys];
+}
+
+/** 事件正文：标题 + 当前页描述（从选项 key 反推，读不到就不显示）。 */
+export function renderEventIntro(snapshot: ObserveSnapshot, eventTexts?: EventTextIndex): string | null {
+  if (!eventTexts) return null;
+  let page = '';
+  for (const option of [...(snapshot.options ?? []), ...(snapshot.also ?? [])]) {
+    const data = option.data ?? {};
+    const titleKey = typeof data.titleKey === 'string' ? data.titleKey.trim() : '';
+    const textKey = typeof data.textKey === 'string' ? data.textKey.trim() : '';
+    const base = titleKey.includes('.options.') ? titleKey : textKey;
+    if (!base.includes('.options.')) continue;
+    page = base.split('.options.')[0] ?? '';
+    if (page) break;
+  }
+  if (!page) return null;
+  const eventId = page.split('.pages.')[0] ?? '';
+  const title = eventId ? (eventTexts[`${eventId}.title`] ?? '') : '';
+  const body = eventTexts[`${page}.description`] ?? '';
+  if (!title && !body) return null;
+  const lines: string[] = [];
+  if (title) lines.push(`- 事件标题：${title}`);
+  if (body) lines.push(`- 事件正文：${flatText(body, 600)}`);
+  return lines.join('\n');
+}
+
+/** 事件选项文案：标题 + 正文；选项附带遗物时同时给出遗物说明。 */
+function renderEventOptionText(
+  option: ObserveOption,
+  eventTexts?: EventTextIndex,
+  relics?: Record<string, { title: string; description: string }>,
+): string {
+  const data = option.data ?? {};
+  const titleKey = typeof data.titleKey === 'string' ? data.titleKey.trim() : '';
+  const textKey = typeof data.textKey === 'string' ? data.textKey.trim() : '';
+  const title = titleKey ? (eventTexts?.[titleKey] ?? '') : '';
+  const body = textKey ? (eventTexts?.[`${textKey}.description`] ?? '') : '';
+
+  const pieces: string[] = [];
+  if (title) pieces.push(title);
+  if (body) pieces.push(flatText(body, 200));
+
+  const relicId = pickRelicId(option);
+  const relicText = relicId ? relics?.[relicId] : undefined;
+  if (relicText && (relicText.title || relicText.description)) {
+    pieces.push(
+      `获得遗物 ${relicText.title || relicId}${relicText.description ? `：${flatText(relicText.description, 120)}` : ''}`,
+    );
+  }
+  return pieces.length > 0 ? ` ｜ ${pieces.join('；')}` : '';
+}
+
+/** 单行化并截断，避免长文本撑爆上下文。 */
+function flatText(text: string, max: number): string {
+  const one = text.replace(/\n/g, ' ').trim();
+  return one.length > max ? `${one.slice(0, max)}…` : one;
 }
 
 function renderCardText(t: CardTextInfo | undefined): string {

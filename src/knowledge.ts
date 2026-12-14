@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pickCardId } from './context.ts';
+import { isCardOption, pickCardId } from './context.ts';
 import type { CardTextIndex } from './context.ts';
 import type { ObserveSnapshot } from './types.ts';
 
@@ -119,7 +119,7 @@ export function buildTags(snapshot: ObserveSnapshot, texts: CardTextIndex): Set<
       addCard(texts.byUid[option.id.slice('play:'.length)]?.id);
     } else if (option.id.startsWith('select:') && typeof option.data?.uid === 'number') {
       addCard(texts.byUid[String(option.data.uid)]?.id);
-    } else {
+    } else if (isCardOption(option)) {
       addCard(pickCardId(option));
     }
     if (typeof option.data?.titleKey === 'string') tags.add(`event:${option.data.titleKey}`);
